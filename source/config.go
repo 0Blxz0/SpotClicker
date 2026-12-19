@@ -10,12 +10,13 @@ import (
 )
 
 type spotConfig struct {
-	WatchX int32 `json:"watchX"`
-	WatchY int32 `json:"watchY"`
-	ClickX int32 `json:"clickX"`
-	ClickY int32 `json:"clickY"`
-	Same   bool  `json:"clickSameSpot"`
-	Off    bool  `json:"off,omitempty"` // switched off in the list
+	WatchX int32  `json:"watchX"`
+	WatchY int32  `json:"watchY"`
+	ClickX int32  `json:"clickX"`
+	ClickY int32  `json:"clickY"`
+	Same   bool   `json:"clickSameSpot"`
+	Off    bool   `json:"off,omitempty"` // switched off in the list
+	Name   string `json:"name,omitempty"`
 }
 
 type config struct {
@@ -58,6 +59,9 @@ func parseConfig(data []byte) config {
 		c.Hotkeys = defaultHotkeys()
 	}
 	c.Settings = c.Settings.sanitized()
+	for i := range c.Spots {
+		c.Spots[i].Name = cleanName(c.Spots[i].Name)
+	}
 	return c
 }
 

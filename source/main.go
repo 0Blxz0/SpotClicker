@@ -24,6 +24,7 @@ const (
 	idClear         = 104
 	idTheme         = 105
 	idKeys          = 106
+	idRename        = 107
 	idModeOnce      = 110
 	idModeBurst     = 111
 	idBurstSecs     = 112
@@ -56,7 +57,7 @@ const (
 	bannerClass = "SpotClickerBanner"
 	markerClass = "SpotClickerMarker"
 
-	clientW   = 860
+	clientW   = 956
 	clientH   = 624
 	maxSpots  = 10
 	listHeadH = 30
@@ -129,6 +130,7 @@ type ctl struct {
 }
 
 type spotView struct {
+	Name            string
 	Watch, Click    POINT
 	Same, On        bool
 	Base, Now       RGB
@@ -171,6 +173,10 @@ type app struct {
 	listHotSwitch bool // the mouse is on that row's switch
 	view          []spotView
 
+	nameBox   uintptr // the edit control for a spot's name
+	naming    *Spot   // the spot being renamed, nil for none
+	namingRow int     // and its place in the list
+
 	pick     *picker
 	markers  []*marker
 	markerBy map[uintptr]*marker
@@ -212,7 +218,7 @@ func main() {
 	a.eng = &Engine{set: a.set}
 	for _, s := range cfg.Spots {
 		a.eng.spots = append(a.eng.spots, &Spot{
-			Watch: POINT{s.WatchX, s.WatchY}, Click: POINT{s.ClickX, s.ClickY}, Same: s.Same, Enabled: !s.Off,
+			Name: s.Name, Watch: POINT{s.WatchX, s.WatchY}, Click: POINT{s.ClickX, s.ClickY}, Same: s.Same, Enabled: !s.Off,
 		})
 	}
 	if len(a.eng.spots) > 0 {
@@ -221,13 +227,13 @@ func main() {
 	a.eng.onStop = func() { postMessage(a.hwnd, wmEngineStopped, 0, 0) }
 
 	icon := loadIconNamed(a.hinst, "APP")
-	regClass(mainClass, wndProc, loadCursor(idcArrow), 0, icon)
-	regClass(listClass, listProc, loadCursor(idcArrow), 0, 0)
-	regClass(widgetClass, widgetProc, loadCursor(idcArrow), 0, 0)
-	regClass(keysClass, keysProc, loadCursor(idcArrow), 0, icon)
-	regClass(zoomClass, zoomProc, loadCursor(idcArrow), 0, 0)
-	regClass(bannerClass, bannerProc, loadCursor(idcArrow), 0, 0)
-	regClass(markerClass, markerProc, loadCursor(idcArrow), 0, 0)
+	regClass(mainClass, wndProc, 0, loadCursor(idcArrow), 0, icon)
+	regClass(listClass, listProc, csDblClks, loadCursor(idcArrow), 0, 0)
+	regClass(widgetClass, widgetProc, 0, loadCursor(idcArrow), 0, 0)
+	regClass(keysClass, keysProc, 0, loadCursor(idcArrow), 0, icon)
+	regClass(zoomClass, zoomProc, 0, loadCursor(idcArrow), 0, 0)
+	regClass(bannerClass, bannerProc, 0, loadCursor(idcArrow), 0, 0)
+	regClass(markerClass, markerProc, 0, loadCursor(idcArrow), 0, 0)
 
 	cwDefault := int32(-0x80000000)
 	a.hwnd = createWindow(0, mainClass, "Spot Clicker", mainStyle, cwDefault, cwDefault, 900, 700, 0, 0, a.hinst)
@@ -241,6 +247,12 @@ func main() {
 		vs := virtualScreen()
 		x, y := *cfg.WindowX, *cfg.WindowY
 		if x >= vs.Left && y >= vs.Top && x < vs.Right-a.sc(100) && y < vs.Bottom-a.sc(60) {
+			// The window used to be narrower. If it was saved near the right
+			// edge, bring it back in so its close button stays on the screen.
+			r, wa := getWindowRect(a.hwnd), monitorWorkArea(POINT{x, y})
+			if over := x + r.Right - r.Left - wa.Right; over > 0 && over <= a.sc(112) {
+				x = max(wa.Left, x-over)
+			}
 			setWindowPos(a.hwnd, 0, x, y, 0, 0, swpNoSize|swpNoZOrder|swpNoActivate)
 		}
 	}
@@ -271,8 +283,9 @@ func main() {
 	}
 }
 
-func regClass(name string, proc func(hwnd, msg, wp, lp uintptr) uintptr, cursor, brush, icon uintptr) {
+func regClass(name string, proc func(hwnd, msg, wp, lp uintptr) uintptr, style uint32, cursor, brush, icon uintptr) {
 	wc := WNDCLASSEXW{
+		Style:         style,
 		LpfnWndProc:   syscall.NewCallback(proc),
 		HInstance:     theApp.hinst,
 		HCursor:       cursor,
@@ -365,11 +378,13 @@ func (a *app) addWidget(kind, id int, text string, r RECT) *widget {
 
 // Controls are created in tab order: the spots column, then the settings.
 func (a *app) createControls() {
-	a.addWidget(wkGhost, idSetClick, "Set click point", RECT{108, 65, 216, 93})
-	a.addWidget(wkGhost, idRemove, "Remove", RECT{224, 65, 300, 93})
-	a.addWidget(wkGhost, idClear, "Clear all", RECT{308, 65, 384, 93})
-	a.addWidget(wkAccent, idAdd, "+  Add spot", RECT{392, 65, 488, 93})
-	a.list = a.addCtl(listClass, "", wsTabStop, 0, rcList).hwnd
+	a.addWidget(wkGhost, idRename, "Rename", RECT{120, 65, 196, 93})
+	a.addWidget(wkGhost, idSetClick, "Set click point", RECT{204, 65, 312, 93})
+	a.addWidget(wkGhost, idRemove, "Remove", RECT{320, 65, 396, 93})
+	a.addWidget(wkGhost, idClear, "Clear all", RECT{404, 65, 480, 93})
+	a.addWidget(wkAccent, idAdd, "+  Add spot", RECT{488, 65, 584, 93})
+	a.list = a.addCtl(listClass, "", wsTabStop|wsClipChildren, 0, rcList).hwnd
+	a.createNameBox()
 	a.addWidget(wkStart, idStart, "", rcStart)
 
 	tabs := []int{idModeOnce, idModeBurst, idModeTimer, idModeSeq}
@@ -394,7 +409,7 @@ func (a *app) createControls() {
 	}
 	for i, o := range optionRows {
 		y := int32(optSwitchTop + i*optRowH)
-		w := a.addWidget(wkSwitchRow, o.id, o.label, RECT{512, y, 836, y + optRowH})
+		w := a.addWidget(wkSwitchRow, o.id, o.label, RECT{608, y, 932, y + optRowH})
 		w.hint, w.on = o.hint, a.isOn(o.id)
 	}
 	a.addWidget(wkKeys, idKeys, "Hotkeys", rcKeysBtn)
@@ -432,6 +447,8 @@ func (a *app) numbers() map[int]*int {
 
 func (a *app) layout() {
 	a.editH = a.textHeight(a.fontN)
+	sendMessage(a.nameBox, wmSetFont, a.fontN, 0)
+	sendMessage(a.nameBox, emSetMargins, 3, 0) // both sides 0, so the name stays put when it opens
 	for _, c := range a.ctls {
 		sendMessage(c.hwnd, wmSetFont, a.fontN, 0)
 		if !c.field {
@@ -561,7 +578,7 @@ func (a *app) save() {
 	}
 	a.eng.mu.Lock()
 	for _, s := range a.eng.spots {
-		c.Spots = append(c.Spots, spotConfig{s.Watch.X, s.Watch.Y, s.Click.X, s.Click.Y, s.Same, !s.Enabled})
+		c.Spots = append(c.Spots, spotConfig{s.Watch.X, s.Watch.Y, s.Click.X, s.Click.Y, s.Same, !s.Enabled, s.Name})
 	}
 	a.eng.mu.Unlock()
 	if a.hwnd != 0 && !isIconic(a.hwnd) && a.pick == nil {
@@ -667,6 +684,7 @@ func (a *app) clearSpots() {
 }
 
 func (a *app) spotsChanged() {
+	a.finishRename(true)
 	n := a.spotCount()
 	if a.selected >= n {
 		a.selected = n - 1
@@ -682,6 +700,7 @@ func (a *app) spotsChanged() {
 
 // selectionChanged keeps the selection visible without saving.
 func (a *app) selectionChanged() {
+	a.finishRename(true)
 	a.scrollToSelected()
 	invalidate(a.list)
 	a.updateButtons()
@@ -702,6 +721,7 @@ func (a *app) scrollToSelected() {
 func (a *app) updateButtons() {
 	n := a.spotCount()
 	enableWindow(a.h[idSetClick], a.targetSpot() >= 0)
+	enableWindow(a.h[idRename], a.selected >= 0 && a.selected < n)
 	enableWindow(a.h[idRemove], a.selected >= 0 && a.selected < n)
 	enableWindow(a.h[idClear], n > 0)
 	enableWindow(a.h[idAdd], n < maxSpots)
@@ -739,7 +759,7 @@ func (a *app) snapshot() (views []spotView, st Stats, running bool, msg string) 
 	defer e.mu.Unlock()
 	now := time.Now()
 	for _, s := range e.spots {
-		v := spotView{Watch: s.Watch, Click: s.clickPoint(), Same: s.Same, On: s.Enabled, Now: s.now, HasNow: s.hasNow, Clicks: s.clicks}
+		v := spotView{Name: s.Name, Watch: s.Watch, Click: s.clickPoint(), Same: s.Same, On: s.Enabled, Now: s.now, HasNow: s.hasNow, Clicks: s.clicks}
 		taking := false // it's this spot's turn in sequence mode
 		switch s.state {
 		case StStopped:
@@ -840,7 +860,7 @@ func (a *app) updateStatus(views []spotView, st Stats, running bool, msg string)
 	clicks := plural(st.TotalClicks, "click")
 	switch covered := a.coveredSpot(views); {
 	case covered >= 0:
-		status, warn = fmt.Sprintf("Spot %d is under this window. Move the window off your spots.", covered+1), true
+		status, warn = spotTitle(views[covered].Name, covered)+" is under this window. Move the window off your spots.", true
 	case running && mode == ModeTimer:
 		status = fmt.Sprintf("Auto-clicking %s.  %s so far.", plural(on, "spot"), clicks)
 	case running && mode == ModeSequence:
@@ -956,6 +976,7 @@ func wndProc(hwnd, msg, wp, lp uintptr) uintptr {
 		return 0
 	case wmDpiChanged:
 		a.closeKeys() // it's laid out for the old size
+		a.finishRename(true)
 		a.dpi = int(loword(wp))
 		a.createFonts()
 		a.layout()
@@ -967,6 +988,7 @@ func wndProc(hwnd, msg, wp, lp uintptr) uintptr {
 		return 0
 	case wmClose:
 		a.eng.Stop("")
+		a.finishRename(true)
 		a.save()
 		destroyWindow(hwnd)
 		return 0
@@ -1021,6 +1043,10 @@ func (a *app) onCommand(id int, code uint32) {
 		if i := a.targetSpot(); i >= 0 {
 			a.startPick(pickClickPoint, i)
 		}
+	case idOK, idCancel: // Enter and Esc, from the dialog keyboard handling
+		a.finishRename(id == idOK)
+	case idRename:
+		a.startRename(a.selected)
 	case idRemove:
 		a.removeSelected()
 	case idClear:
@@ -1102,24 +1128,39 @@ func listProc(hwnd, msg, wp, lp uintptr) uintptr {
 		a.listHot, a.listHotSwitch = -1, false
 		invalidate(hwnd)
 		return 0
-	case wmLButtonDown:
+	case wmLButtonDown, wmLButtonDblClk:
 		setFocus(hwnd)
 		if row, onSwitch := a.listHit(lp); row >= 0 {
 			a.selected = row
-			if onSwitch {
+			switch {
+			case onSwitch: // both clicks of a double-click count
 				a.toggleSpot(row)
-			} else {
+			case uint32(msg) == wmLButtonDblClk:
+				a.startRename(row)
+			default:
 				a.selectionChanged()
 			}
 		}
 		return 0
+	case wmCommand:
+		if lp == a.nameBox && hiword(wp) == enKillFocus {
+			a.finishRename(true)
+		}
+		return 0
+	case wmCtlColorEdit:
+		setTextColor(wp, th.text)
+		setBkColor(wp, th.field)
+		return a.fieldBrush
 	case wmMouseWheel:
+		a.finishRename(true) // its row is about to move
 		delta := int(int16(hiword(wp)))
 		a.scroll = max(0, min(a.scroll-delta/120, len(a.view)-listRows))
 		invalidate(hwnd)
 		return 0
 	case wmKeyDown:
 		switch wp {
+		case vkF2:
+			a.startRename(a.selected)
 		case vkDelete:
 			a.removeSelected()
 		case vkSpace:

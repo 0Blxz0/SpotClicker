@@ -133,6 +133,7 @@ func init() {
 		}},
 		{id: "addSpot", name: "Add spot (pick it)", ctl: idAdd},
 		{id: "setClickPoint", name: "Set click point (pick it)", ctl: idSetClick},
+		{id: "renameSpot", name: "Rename selected spot", ctl: idRename},
 		{id: "removeSpot", name: "Remove selected spot", ctl: idRemove},
 		{id: "clearSpots", name: "Clear all spots", ctl: idClear},
 		{id: "cancelPick", name: "Cancel picking"}, // only active while picking
@@ -179,13 +180,14 @@ func hotkeyID(actionID string) int {
 }
 
 // registerHotkeys turns on every hotkey that's set, except Cancel picking,
-// which is only on while picking.
+// which is only on while picking, and the ones that get in the way of typing
+// a name.
 func (a *app) registerHotkeys() {
 	a.unregisterHotkeys()
 	a.keyErr = map[string]bool{}
 	for i, act := range actions {
 		k := a.keys[act.id]
-		if k.Key == 0 || act.id == "cancelPick" {
+		if k.Key == 0 || act.id == "cancelPick" || a.pausedForNaming(k) {
 			continue
 		}
 		if !registerHotKey(a.hwnd, i+1, k.Mods|modNoRepeat, k.Key) {
@@ -305,7 +307,7 @@ type keyRow struct {
 // keysLayout places the Hotkeys window's sections and rows, in 96-DPI pixels:
 // two columns of cards, one row per action (spots two to a row).
 func keysLayout() (heads []keyHead, cards []RECT, rows []keyRow) {
-	const top, colW, rowH = 88, 350, 32
+	const top, colW, rowH = 88, 350, 30
 	y := [2]int32{top, top}
 	for g, kg := range keyGroups {
 		col, x := 0, int32(20)

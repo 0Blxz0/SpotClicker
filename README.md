@@ -25,6 +25,18 @@ Built for grabbing red packets on more than one account at once.
 In the color modes each spot is watched separately. If packets appear in both windows at the
 same moment, both clicks go out together, less than a millisecond apart.
 
+## Naming spots
+
+Double-click a spot in the list to give it a name, like "Left account". You can also select it
+and click **Rename** or press **F2**. Enter saves the name and Esc cancels; clicking somewhere
+else saves it too. To remove a name, clear the box.
+
+Names can be up to 40 characters and are saved with the spot. Long ones are cut short in the
+list. A spot without a name shows as "Spot 1", "Spot 2" and so on.
+
+While you type a name, hotkeys that are plain letters, numbers or editing keys are paused so
+you can type them. F-keys and Ctrl / Alt combinations keep working.
+
 ## Switching spots on and off
 
 Each spot in the list has its own switch. A spot that's switched off stays in the list with
@@ -57,7 +69,7 @@ combination like Ctrl+Shift+1. Backspace clears the box; Esc cancels.
 
 You can set hotkeys for:
 - **General:** Start / stop, Add spot at the mouse, Set click point at the mouse, Add spot and
-  Set click point (pick them on screen), Remove selected spot, Clear all spots, Cancel picking.
+  Set click point (pick them on screen), Rename and Remove selected spot, Clear all spots, Cancel picking.
 - **Switch mode:** On change, Burst, Timer, Sequence.
 - **Switch options:** Watch again after a click, Non-activating click, Put the mouse back,
   Show markers, Keep this window on top, Theme.
@@ -83,6 +95,7 @@ These keys work in the list and can't be changed:
 | Key | What it does |
 |---|---|
 | **Space** | Switch the selected spot on or off |
+| **F2** | Rename the selected spot |
 | **Delete** | Remove the selected spot |
 | Mouse into the **top-left corner** | Emergency stop (anywhere) |
 
@@ -155,4 +168,5 @@ go-winres make --arch amd64
 GOOS=windows GOARCH=amd64 go build -trimpath -ldflags "-H windowsgui -s -w" -o SpotClicker.exe .
 ```
 
-`go test ./...` runs the tests for the click engine (sequence turns, switching spots off).
+`go test ./...` runs the tests for the click engine (sequence turns, switching spots off),
+the hotkeys and the spot names.

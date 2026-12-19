@@ -551,19 +551,31 @@ type column struct {
 	align uint32
 }
 
-var listCols = []column{
-	{8, 32, "On", dtLeft},
-	{46, 18, "#", dtLeft},
-	{66, 74, "Watch", dtLeft},
-	{142, 74, "Click", dtLeft},
-	{218, 76, "Color", dtLeft},
-	{298, 100, "Status", dtLeft},
-	{400, 46, "Clicks", dtRight},
+const (
+	colOn = iota
+	colNum
+	colName
+	colWatch
+	colClick
+	colColor
+	colStatus
+	colClicks
+)
+
+var listCols = [...]column{
+	colOn:     {8, 32, "On", dtLeft},
+	colNum:    {46, 18, "#", dtLeft},
+	colName:   {66, 90, "Name", dtLeft},
+	colWatch:  {162, 74, "Watch", dtLeft},
+	colClick:  {238, 74, "Click", dtLeft},
+	colColor:  {314, 76, "Color", dtLeft},
+	colStatus: {394, 100, "Status", dtLeft},
+	colClicks: {496, 46, "Clicks", dtRight},
 }
 
 // overListSwitch reports whether x (in list pixels) is on a row's switch.
 func (a *app) overListSwitch(x int32) bool {
-	c := listCols[0]
+	c := listCols[colOn]
 	return x >= a.sc(c.x-6) && x < a.sc(c.x+c.w+2)
 }
 
@@ -606,21 +618,29 @@ func (a *app) paintList(p *painter, rc RECT) {
 			textCol = th.faint
 		}
 
-		sw := cell(0)
+		sw := cell(colOn)
 		swW, swH := a.sc(28), a.sc(16)
 		swTop := top + (rowH-swH)/2
 		a.drawSwitch(p, RECT{sw.Left, swTop, sw.Left + swW, swTop + swH}, v.On, i == a.listHot && a.listHotSwitch, true)
 
-		p.text(strconv.Itoa(i+1), cell(1), a.fontSmallB, th.muted, flags)
-		p.text(fmt.Sprintf("%d, %d", v.Watch.X, v.Watch.Y), cell(2), a.fontN, textCol, flags)
+		p.text(strconv.Itoa(i+1), cell(colNum), a.fontSmallB, th.muted, flags)
+		switch {
+		case a.naming != nil && i == a.namingRow: // the name box sits in here
+			p.frame(a.nameFrame(i), a.sc(6), th.field, th.accent)
+		case v.Name == "":
+			p.text(spotTitle("", i), cell(colName), a.fontN, th.faint, flags)
+		default:
+			p.text(v.Name, cell(colName), a.fontN, textCol, flags)
+		}
+		p.text(fmt.Sprintf("%d, %d", v.Watch.X, v.Watch.Y), cell(colWatch), a.fontN, textCol, flags)
 		if v.Same {
-			p.text("same spot", cell(3), a.fontN, th.faint, flags)
+			p.text("same spot", cell(colClick), a.fontN, th.faint, flags)
 		} else {
-			p.text(fmt.Sprintf("%d, %d", v.Click.X, v.Click.Y), cell(3), a.fontN, textCol, flags)
+			p.text(fmt.Sprintf("%d, %d", v.Click.X, v.Click.Y), cell(colClick), a.fontN, textCol, flags)
 		}
 
 		// While watching: starting color -> color now. Otherwise the color now.
-		c := cell(4)
+		c := cell(colColor)
 		sz := a.sc(14)
 		y := top + (rowH-sz)/2
 		swatch := func(x int32, col RGB) {
@@ -640,8 +660,8 @@ func (a *app) paintList(p *painter, rc RECT) {
 			p.text(v.Now.hex(), RECT{c.Left + sz + a.sc(6), top, c.Right, top + rowH}, a.fontSmall, th.muted, flags)
 		}
 
-		a.pill(p, v.Label, v.Color, th.card, cell(5).Left, top+rowH/2)
-		p.text(strconv.Itoa(v.Clicks), cell(6), a.fontN, textCol, flags|dtRight)
+		a.pill(p, v.Label, v.Color, th.card, cell(colStatus).Left, top+rowH/2)
+		p.text(strconv.Itoa(v.Clicks), cell(colClicks), a.fontN, textCol, flags|dtRight)
 	}
 	if n := len(a.view); n > listRows {
 		track := RECT{rc.Right - a.sc(4), headH + a.sc(4), rc.Right - a.sc(1), rc.Bottom - a.sc(4)}
@@ -659,23 +679,23 @@ var (
 	rcIcon      = RECT{20, 17, 52, 49}
 	rcTitle     = RECT{64, 13, 480, 36}
 	rcSubtitle  = RECT{64, 36, 600, 53}
-	rcPill      = RECT{440, 22, 656, 46} // right-aligned, as wide as its text
-	rcKeysBtn   = RECT{664, 20, 752, 48}
-	rcTheme     = RECT{760, 20, 840, 48}
-	rcSpotsHead = RECT{20, 65, 108, 93}
-	rcModeHead  = RECT{508, 65, 840, 93}
-	rcSpotsCard = RECT{20, 100, 488, 458}
-	rcList      = RECT{28, 104, 480, 454}
-	rcStatus    = RECT{20, 468, 488, 488}
-	rcStats     = RECT{20, 488, 488, 506}
-	rcStart     = RECT{20, 516, 488, 568}
-	rcModeCard  = RECT{508, 100, 840, 346}
-	rcTabs      = RECT{520, 112, 828, 146}
-	rcModeDesc  = RECT{522, 152, 826, 184}
-	rcOptHead   = RECT{508, 352, 840, 380}
-	rcOptCard   = RECT{508, 386, 840, 568}
-	rcPollRow   = RECT{522, 390, 826, 428}
-	rcFooter    = RECT{20, 584, 840, 624}
+	rcPill      = RECT{536, 22, 752, 46} // right-aligned, as wide as its text
+	rcKeysBtn   = RECT{760, 20, 848, 48}
+	rcTheme     = RECT{856, 20, 936, 48}
+	rcSpotsHead = RECT{20, 65, 116, 93}
+	rcModeHead  = RECT{604, 65, 936, 93}
+	rcSpotsCard = RECT{20, 100, 584, 458}
+	rcList      = RECT{28, 104, 576, 454}
+	rcStatus    = RECT{20, 468, 584, 488}
+	rcStats     = RECT{20, 488, 584, 506}
+	rcStart     = RECT{20, 516, 584, 568}
+	rcModeCard  = RECT{604, 100, 936, 346}
+	rcTabs      = RECT{616, 112, 924, 146}
+	rcModeDesc  = RECT{618, 152, 922, 184}
+	rcOptHead   = RECT{604, 352, 936, 380}
+	rcOptCard   = RECT{604, 386, 936, 568}
+	rcPollRow   = RECT{618, 390, 922, 428}
+	rcFooter    = RECT{20, 584, 936, 624}
 )
 
 const (
@@ -688,7 +708,7 @@ const (
 // modeRow is where row i of the mode card's settings goes.
 func modeRow(i int) RECT {
 	top := int32(modeRowTop + i*modeRowH)
-	return RECT{522, top, 826, top + modeRowH}
+	return RECT{618, top, 922, top + modeRowH}
 }
 
 // fieldParts lays out the right-hand side of a settings row: the number box
@@ -766,7 +786,7 @@ func (a *app) paintModeCard(p *painter) {
 	}
 	if info.note != "" {
 		top := modeRow(len(rows)).Top + 10
-		p.text(info.note, a.r(RECT{522, top, 826, top + 34}), a.fontSmall, th.faint, dtLeft|dtWordBreak)
+		p.text(info.note, a.r(RECT{618, top, 922, top + 34}), a.fontSmall, th.faint, dtLeft|dtWordBreak)
 	}
 }
 

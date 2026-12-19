@@ -47,7 +47,7 @@ func (a *app) startPick(mode, spot int) {
 	if mode == pickAddSpot {
 		p.text = "Click the spot to watch      Right-click = cancel"
 	} else {
-		p.text = fmt.Sprintf("Click where spot %d should click      Right-click = click the watched spot itself", spot+1)
+		p.text = fmt.Sprintf("Click where %s should click      Right-click = click the watched spot itself", a.titleAt(spot))
 	}
 	if cancel.Key != 0 {
 		p.text += "      " + cancel.String() + " = cancel"

@@ -146,6 +146,7 @@ const (
 )
 
 type Spot struct {
+	Name    string // what the user calls it, "" for none
 	Watch   POINT
 	Click   POINT
 	Same    bool // click exactly where we watch

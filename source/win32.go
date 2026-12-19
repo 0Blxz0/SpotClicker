@@ -182,6 +182,10 @@ const (
 	enKillFocus = 0x200
 	enChange    = 0x300
 
+	emSetSel       = 0xB1
+	emSetLimitText = 0xC5
+	emSetMargins   = 0xD3
+
 	wmCreate         = 0x0001
 	wmDestroy        = 0x0002
 	wmSetFocus       = 0x0007
@@ -207,6 +211,7 @@ const (
 	wmMouseMove      = 0x0200
 	wmLButtonDown    = 0x0201
 	wmLButtonUp      = 0x0202
+	wmLButtonDblClk  = 0x0203
 	wmRButtonDown    = 0x0204
 	wmRButtonUp      = 0x0205
 	wmMouseWheel     = 0x020A
@@ -216,6 +221,8 @@ const (
 	wmThemeChanged   = 0x031A
 	wmDpiChanged     = 0x02E0
 	wmApp            = 0x8000
+
+	csDblClks = 0x8 // class style: send double-click messages
 
 	dlgcWantArrows  = 0x1
 	dlgcWantAllKeys = 0x4
@@ -257,6 +264,7 @@ const (
 	vkUp        = 0x26
 	vkDown      = 0x28
 	vkDelete    = 0x2E
+	vkF2        = 0x71
 	vkF6        = 0x75
 	vkF7        = 0x76
 	vkF8        = 0x77
