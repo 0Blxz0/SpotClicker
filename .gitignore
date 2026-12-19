@@ -1,0 +1,3 @@
+# Build output (download builds from the Releases page instead)
+*.exe
+*.syso
