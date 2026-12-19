@@ -89,6 +89,8 @@ var (
 	pDrawIconEx                    = modUser32.NewProc("DrawIconEx")
 	pDestroyIcon                   = modUser32.NewProc("DestroyIcon")
 	pRedrawWindow                  = modUser32.NewProc("RedrawWindow")
+	pGetAsyncKeyState              = modUser32.NewProc("GetAsyncKeyState")
+	pMapVirtualKeyW                = modUser32.NewProc("MapVirtualKeyW")
 
 	pCreateCompatibleDC     = modGdi32.NewProc("CreateCompatibleDC")
 	pCreateCompatibleBitmap = modGdi32.NewProc("CreateCompatibleBitmap")
@@ -193,6 +195,11 @@ const (
 	wmSetFont        = 0x0030
 	wmGetDlgCode     = 0x0087
 	wmKeyDown        = 0x0100
+	wmKeyUp          = 0x0101
+	wmChar           = 0x0102
+	wmSysKeyDown     = 0x0104
+	wmSysKeyUp       = 0x0105
+	wmSysChar        = 0x0106
 	wmCommand        = 0x0111
 	wmTimer          = 0x0113
 	wmCtlColorEdit   = 0x0133
@@ -210,8 +217,12 @@ const (
 	wmDpiChanged     = 0x02E0
 	wmApp            = 0x8000
 
-	dlgcWantArrows = 0x1
-	dlgcWantChars  = 0x80
+	dlgcWantArrows  = 0x1
+	dlgcWantAllKeys = 0x4
+	dlgcWantChars   = 0x80
+
+	idOK     = 1
+	idCancel = 2
 
 	swHide    = 0
 	swShowNA  = 8
@@ -234,7 +245,12 @@ const (
 	smCxVirtualScreen = 78
 	smCyVirtualScreen = 79
 
+	modAlt      = 0x1
+	modControl  = 0x2
+	modShift    = 0x4
+	modWin      = 0x8
 	modNoRepeat = 0x4000
+	vkBack      = 0x08
 	vkTab       = 0x09
 	vkEscape    = 0x1B
 	vkSpace     = 0x20
@@ -291,6 +307,7 @@ const (
 	llmhfInjected         = 0x1
 	colorOnColor          = 3
 	tmeLeave              = 0x2
+	mapvkVkToChar         = 2
 	imageIcon             = 1
 	diNormal              = 3
 	rdwInvalidate         = 0x1
@@ -691,6 +708,18 @@ func trackMouseLeave(hwnd uintptr) {
 func getFocus() uintptr {
 	r, _, _ := pGetFocus.Call()
 	return r
+}
+
+// getAsyncKeyState returns the state of a key right now; the 0x8000 bit
+// means it's held down.
+func getAsyncKeyState(vk uint32) uint16 {
+	r, _, _ := pGetAsyncKeyState.Call(uintptr(vk))
+	return uint16(r)
+}
+
+func mapVirtualKey(code, mapType uint32) uint32 {
+	r, _, _ := pMapVirtualKeyW.Call(uintptr(code), uintptr(mapType))
+	return uint32(r)
 }
 
 func isWindowEnabled(hwnd uintptr) bool {

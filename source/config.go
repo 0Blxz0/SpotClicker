@@ -19,10 +19,15 @@ type spotConfig struct {
 }
 
 type config struct {
-	Settings Settings     `json:"settings"`
-	Spots    []spotConfig `json:"spots"`
-	WindowX  *int32       `json:"windowX,omitempty"`
-	WindowY  *int32       `json:"windowY,omitempty"`
+	Settings Settings          `json:"settings"`
+	Spots    []spotConfig      `json:"spots"`
+	Hotkeys  map[string]Hotkey `json:"hotkeys"` // by action id; Key 0 = cleared
+	WindowX  *int32            `json:"windowX,omitempty"`
+	WindowY  *int32            `json:"windowY,omitempty"`
+}
+
+func defaultConfig() config {
+	return config{Settings: defaultSettings(), Hotkeys: defaultHotkeys()}
 }
 
 func configPath() string {
@@ -34,14 +39,23 @@ func configPath() string {
 }
 
 func loadConfig() config {
-	c := config{Settings: defaultSettings()}
 	data, err := os.ReadFile(configPath())
 	if err != nil {
-		return c
+		return defaultConfig()
 	}
+	return parseConfig(data)
+}
+
+// parseConfig reads a saved config. Anything it leaves out keeps its
+// default, including the hotkeys of configs saved before there were more.
+func parseConfig(data []byte) config {
+	c := defaultConfig()
 	data = bytes.TrimPrefix(data, []byte("\xEF\xBB\xBF")) // a byte-order mark, if Notepad saved it
 	if json.Unmarshal(data, &c) != nil {
-		return config{Settings: defaultSettings()}
+		return defaultConfig()
+	}
+	if c.Hotkeys == nil { // "hotkeys": null
+		c.Hotkeys = defaultHotkeys()
 	}
 	c.Settings = c.Settings.sanitized()
 	return c

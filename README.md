@@ -51,15 +51,40 @@ Set clicks per spot to 1 to just cycle through your spots, one click each.
 
 ## Hotkeys
 
+Every button, mode and switch can have a hotkey. Click **Hotkeys** at the top of the window,
+click the box next to an action, then press the keys you want: a single key like F9, or a
+combination like Ctrl+Shift+1. Backspace clears the box; Esc cancels.
+
+You can set hotkeys for:
+- **General:** Start / stop, Add spot at the mouse, Set click point at the mouse, Add spot and
+  Set click point (pick them on screen), Remove selected spot, Clear all spots, Cancel picking.
+- **Switch mode:** On change, Burst, Timer, Sequence.
+- **Switch options:** Watch again after a click, Non-activating click, Put the mouse back,
+  Show markers, Keep this window on top, Theme.
+- **Switch spots on / off:** one for each of spots 1 to 10.
+
+Hotkeys work in any window, even while your game has the focus. While Spot Clicker is open,
+other programs don't receive those keys, so avoid plain letters or numbers you type with
+(use them with Ctrl or Alt instead). If one key is already set for another action, the other
+action loses it. If another program has the keys, the box turns red and they won't work.
+Opening the Hotkeys window stops the clicker, and the hotkeys are paused until you click Done.
+
+The defaults:
+
 | Key | What it does |
 |---|---|
 | **F6** | Start / stop |
 | **F7** | Add a spot at the mouse position |
 | **F8** | Set the selected spot's click point at the mouse position |
 | **Esc** | Cancel picking a spot |
-| **Space** (in the list) | Switch the selected spot on or off |
-| **Delete** (in the list) | Remove the selected spot |
-| Mouse into the **top-left corner** | Emergency stop |
+
+These keys work in the list and can't be changed:
+
+| Key | What it does |
+|---|---|
+| **Space** | Switch the selected spot on or off |
+| **Delete** | Remove the selected spot |
+| Mouse into the **top-left corner** | Emergency stop (anywhere) |
 
 ## Settings
 

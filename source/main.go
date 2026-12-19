@@ -23,6 +23,7 @@ const (
 	idRemove        = 103
 	idClear         = 104
 	idTheme         = 105
+	idKeys          = 106
 	idModeOnce      = 110
 	idModeBurst     = 111
 	idBurstSecs     = 112
@@ -42,11 +43,6 @@ const (
 	idPoll          = 126
 	idClickMethod   = 127
 	idStart         = 130
-
-	hkToggle  = 1
-	hkAdd     = 2
-	hkClickPt = 3
-	hkEsc     = 4
 
 	timerUI         = 1
 	timerZoom       = 2
@@ -180,7 +176,10 @@ type app struct {
 	markerBy map[uintptr]*marker
 	preview  *sampler
 
-	hotkeyErr []string
+	keys    map[string]Hotkey // by action id
+	keyErr  map[string]bool   // actions whose hotkey another program has
+	keysWin *keysWindow       // the Hotkeys window, while it's open
+
 	rateAt    time.Time
 	rateScans uint64
 	rate      float64
@@ -205,6 +204,7 @@ func main() {
 		widgets:  map[uintptr]*widget{},
 		edits:    map[uintptr]bool{},
 		markerBy: map[uintptr]*marker{},
+		keys:     cfg.Hotkeys,
 		selected: -1,
 		listHot:  -1,
 	}
@@ -224,6 +224,7 @@ func main() {
 	regClass(mainClass, wndProc, loadCursor(idcArrow), 0, icon)
 	regClass(listClass, listProc, loadCursor(idcArrow), 0, 0)
 	regClass(widgetClass, widgetProc, loadCursor(idcArrow), 0, 0)
+	regClass(keysClass, keysProc, loadCursor(idcArrow), 0, icon)
 	regClass(zoomClass, zoomProc, loadCursor(idcArrow), 0, 0)
 	regClass(bannerClass, bannerProc, loadCursor(idcArrow), 0, 0)
 	regClass(markerClass, markerProc, loadCursor(idcArrow), 0, 0)
@@ -262,7 +263,7 @@ func main() {
 		case m.Message == wmLButtonDown:
 			a.setKbCues(false)
 		}
-		if isDialogMessage(a.hwnd, &m) {
+		if a.keysWin != nil && isDialogMessage(a.keysWin.hwnd, &m) || isDialogMessage(a.hwnd, &m) {
 			continue
 		}
 		translateMessage(&m)
@@ -295,8 +296,19 @@ func (a *app) pickTheme() {
 		deleteObject(a.fieldBrush)
 	}
 	a.fieldBrush = createSolidBrush(th.field)
-	styleTitleBar(a.hwnd, th.dark, th.bg, th.text, th.line)
-	redrawAll(a.hwnd)
+	for _, w := range []uintptr{a.hwnd, a.keysHwnd()} {
+		if w != 0 {
+			styleTitleBar(w, th.dark, th.bg, th.text, th.line)
+			redrawAll(w)
+		}
+	}
+}
+
+func (a *app) keysHwnd() uintptr {
+	if a.keysWin == nil {
+		return 0
+	}
+	return a.keysWin.hwnd
 }
 
 // firstFont returns the first of the named fonts that Windows has.
@@ -385,6 +397,7 @@ func (a *app) createControls() {
 		w := a.addWidget(wkSwitchRow, o.id, o.label, RECT{512, y, 836, y + optRowH})
 		w.hint, w.on = o.hint, a.isOn(o.id)
 	}
+	a.addWidget(wkKeys, idKeys, "Hotkeys", rcKeysBtn)
 	a.addWidget(wkTheme, idTheme, "", rcTheme)
 }
 
@@ -541,20 +554,11 @@ func (a *app) applyTopmost() {
 	setWindowPos(a.hwnd, after, 0, 0, 0, 0, swpNoMove|swpNoSize|swpNoActivate)
 }
 
-func (a *app) registerHotkeys() {
-	for _, k := range []struct {
-		id   int
-		vk   uint32
-		name string
-	}{{hkToggle, vkF6, "F6"}, {hkAdd, vkF7, "F7"}, {hkClickPt, vkF8, "F8"}} {
-		if !registerHotKey(a.hwnd, k.id, modNoRepeat, k.vk) {
-			a.hotkeyErr = append(a.hotkeyErr, k.name)
-		}
-	}
-}
-
 func (a *app) save() {
-	c := config{Settings: a.set}
+	c := config{Settings: a.set, Hotkeys: map[string]Hotkey{}}
+	for _, act := range actions { // cleared ones too, so the defaults don't come back
+		c.Hotkeys[act.id] = a.keys[act.id]
+	}
 	a.eng.mu.Lock()
 	for _, s := range a.eng.spots {
 		c.Spots = append(c.Spots, spotConfig{s.Watch.X, s.Watch.Y, s.Click.X, s.Click.Y, s.Same, !s.Enabled})
@@ -713,7 +717,7 @@ func (a *app) toggle() {
 		a.eng.Stop("")
 	} else {
 		if a.spotCount() == 0 {
-			messageBox(a.hwnd, "Add at least one spot first.\n\nClick \"Add spot\", or point the mouse at the spot and press F7.", "Spot Clicker", mbOK|mbIconWarning)
+			messageBox(a.hwnd, "Add at least one spot first.\n\nTo add one, "+a.addHint()+".", "Spot Clicker", mbOK|mbIconWarning)
 			return
 		}
 		if a.enabledCount() == 0 {
@@ -846,17 +850,23 @@ func (a *app) updateStatus(views []spotView, st Stats, running bool, msg string)
 	case msg != "":
 		status, warn = msg, true
 	case len(views) == 0:
-		status = "Add a spot to watch: click Add spot, or point the mouse at it and press F7."
+		status = "Add a spot to watch: " + a.addHint() + "."
 	case on == 0:
 		status = "Every spot is switched off. Switch one on in the list."
 	case on < len(views):
-		status = fmt.Sprintf("Ready with %d of %d spots on. Press F6 or Start.", on, len(views))
+		status = fmt.Sprintf("Ready with %d of %d spots on. %s", on, len(views), a.startHint())
 	default:
-		status = fmt.Sprintf("Ready with %s. Press F6 or Start.", plural(on, "spot"))
+		status = fmt.Sprintf("Ready with %s. %s", plural(on, "spot"), a.startHint())
 	}
 	method := "normal click"
 	if a.set.ClickMethod == ClickNoActivate {
 		method = "non-activating click"
+	}
+	var taken []string // hotkeys another program has
+	for _, act := range actions {
+		if a.keyErr[act.id] {
+			taken = append(taken, a.keyFor(act.id))
+		}
 	}
 	switch {
 	case running && mode == ModeTimer:
@@ -873,8 +883,8 @@ func (a *app) updateStatus(views []spotView, st Stats, running bool, msg string)
 		if st.LastReact > 0 {
 			stats += fmt.Sprintf("  ·  Last reaction: %.2f ms", float64(st.LastReact.Microseconds())/1000)
 		}
-	case len(a.hotkeyErr) > 0:
-		stats = "Hotkeys taken by another program: " + strings.Join(a.hotkeyErr, ", ")
+	case len(taken) > 0:
+		stats = "Another program has " + strings.Join(taken, ", ") + ", so they don't work here. Change them in Hotkeys."
 	}
 	pill, pillCol := "Ready", th.muted
 	switch {
@@ -945,6 +955,7 @@ func wndProc(hwnd, msg, wp, lp uintptr) uintptr {
 		a.onHotkey(int(wp))
 		return 0
 	case wmDpiChanged:
+		a.closeKeys() // it's laid out for the old size
 		a.dpi = int(loword(wp))
 		a.createFonts()
 		a.layout()
@@ -960,9 +971,7 @@ func wndProc(hwnd, msg, wp, lp uintptr) uintptr {
 		destroyWindow(hwnd)
 		return 0
 	case wmDestroy:
-		for _, id := range []int{hkToggle, hkAdd, hkClickPt} {
-			unregisterHotKey(hwnd, id)
-		}
+		a.unregisterHotkeys()
 		a.destroyMarkers()
 		postQuitMessage(0)
 		return 0
@@ -992,7 +1001,20 @@ func (a *app) onCommand(id int, code uint32) {
 	if code != bnClicked {
 		return
 	}
+	switch {
+	case id >= idKeyBox && id < idKeyBox+len(actions):
+		a.recordKey(id - idKeyBox)
+		return
+	case id == idKeysReset:
+		a.resetHotkeys()
+		return
+	case id == idKeysDone:
+		a.closeKeys()
+		return
+	}
 	switch id {
+	case idKeys:
+		a.openKeys()
 	case idAdd:
 		a.startPick(pickAddSpot, -1)
 	case idSetClick:
@@ -1048,30 +1070,6 @@ func (a *app) onCommand(id int, code uint32) {
 // invalidateBox redraws the frame around a number box, which shows the focus.
 func (a *app) invalidateBox(c *ctl) {
 	invalidateRect(a.hwnd, inset(a.r(RECT{c.x, c.y, c.x + c.w, c.y + c.h}), -2, -2))
-}
-
-func (a *app) onHotkey(id int) {
-	switch id {
-	case hkEsc:
-		a.finishPick(false, POINT{}, false)
-	case hkToggle:
-		if a.pick != nil {
-			a.finishPick(false, POINT{}, false)
-			return
-		}
-		a.toggle()
-	case hkAdd:
-		if a.pick == nil {
-			a.addSpot(getCursorPos())
-		}
-	case hkClickPt:
-		if a.pick != nil {
-			return
-		}
-		if i := a.targetSpot(); i >= 0 {
-			a.setClickPoint(i, getCursorPos(), false)
-		}
-	}
 }
 
 // ---- spot list ----

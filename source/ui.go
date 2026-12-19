@@ -303,6 +303,8 @@ const (
 	wkAccent           // small filled button
 	wkGhost            // small outlined button
 	wkTheme            // the light / dark button in the header
+	wkKeys             // the button in the header that opens the Hotkeys window
+	wkKey              // a box in the Hotkeys window that records a hotkey
 	wkTab              // one choice of the mode picker
 	wkSwitch           // an on/off switch on its own
 	wkSwitchRow        // a settings row: text on the left, switch on the right
@@ -325,6 +327,11 @@ func widgetProc(hwnd, msg, wp, lp uintptr) uintptr {
 	w := a.widgets[hwnd]
 	if w == nil {
 		return defWindowProc(hwnd, msg, wp, lp)
+	}
+	if w.kind == wkKey {
+		if r, ok := a.keyBoxMsg(w, uint32(msg), wp); ok {
+			return r
+		}
 	}
 	switch uint32(msg) {
 	case wmEraseBkgnd:
@@ -409,11 +416,13 @@ func (a *app) paintWidget(p *painter, w *widget, rc RECT) {
 		p.round(rc, radius, col)
 		p.text(label, rc, a.fontBig, th.onAccent, center)
 		// A keycap at the right edge shows the hotkey.
-		kw, kh := a.sc(30), a.sc(22)
-		top := (rc.Top + rc.Bottom - kh) / 2
-		kc := RECT{rc.Right - a.sc(14) - kw, top, rc.Right - a.sc(14), top + kh}
-		p.round(kc, a.sc(6), mix(th.onAccent, col, 0.2))
-		p.text("F6", kc, a.fontSmallB, th.onAccent, center)
+		if key := a.keyFor("startStop"); key != "" {
+			kw, kh := max(p.measure(key, a.fontSmallB)+a.sc(16), a.sc(30)), a.sc(22)
+			top := (rc.Top + rc.Bottom - kh) / 2
+			kc := RECT{rc.Right - a.sc(14) - kw, top, rc.Right - a.sc(14), top + kh}
+			p.round(kc, a.sc(6), mix(th.onAccent, col, 0.2))
+			p.text(key, kc, a.fontSmallB, th.onAccent, center)
+		}
 	case wkAccent:
 		p.fill(rc, th.bg)
 		col := th.accent
@@ -425,7 +434,7 @@ func (a *app) paintWidget(p *painter, w *widget, rc RECT) {
 		}
 		p.round(rc, radius, col)
 		p.text(w.text, rc, a.fontB, th.onAccent, center)
-	case wkGhost, wkTheme:
+	case wkGhost, wkTheme, wkKeys:
 		p.fill(rc, th.bg)
 		fill, col := th.bg, th.text
 		if hot {
@@ -435,11 +444,17 @@ func (a *app) paintWidget(p *painter, w *widget, rc RECT) {
 			col = th.faint
 		}
 		p.frame(rc, radius, fill, th.line)
-		if w.kind == wkTheme {
+		switch w.kind {
+		case wkTheme:
 			a.paintThemeButton(p, rc, fill, col)
-		} else {
+		case wkKeys:
+			a.paintKeysButton(p, rc, col)
+		default:
 			p.text(w.text, rc, a.fontB, col, center)
 		}
+	case wkKey:
+		radius = a.sc(7)
+		a.paintKeyBox(p, w, rc, hot)
 	case wkTab:
 		radius = a.sc(7)
 		p.fill(rc, th.field)
@@ -472,6 +487,20 @@ func (a *app) paintWidget(p *painter, w *widget, rc RECT) {
 	if a.kbCues && getFocus() == w.hwnd {
 		p.outline(rc, radius, th.accent, a.sc(2))
 	}
+}
+
+// paintKeysButton draws the header button that opens the Hotkeys window: a
+// little keyboard and the word.
+func (a *app) paintKeysButton(p *painter, rc RECT, col uint32) {
+	w, h := a.sc(16), a.sc(12)
+	x, y := rc.Left+a.sc(10), (rc.Top+rc.Bottom-h)/2
+	p.outline(RECT{x, y, x + w, y + h}, a.sc(3), col, max(1, a.sc(1)))
+	d := max(2, a.sc(2))
+	for i := range int32(3) { // a row of keys
+		p.dot(x+a.sc(3)+i*a.sc(4), y+a.sc(3), d, col)
+	}
+	p.round(RECT{x + a.sc(4), y + a.sc(7), x + w - a.sc(4), y + a.sc(7) + d}, d/2, col) // the space bar
+	p.text("Hotkeys", RECT{x + w + a.sc(7), rc.Top, rc.Right - a.sc(6), rc.Bottom}, a.fontB, col, dtLeft|dtVCenter|dtSingleLine)
 }
 
 // paintThemeButton draws the header button that picks the color theme: an
@@ -548,7 +577,8 @@ func (a *app) paintList(p *painter, rc RECT) {
 	if len(a.view) == 0 {
 		mid := headH + (rc.Bottom-headH)/2
 		p.text("No spots yet", RECT{0, mid - a.sc(26), rc.Right, mid - a.sc(4)}, a.fontB, th.text, dtCenter|dtBottom|dtSingleLine)
-		p.text("Click Add spot, or point the mouse at a spot and press F7.", RECT{0, mid, rc.Right, mid + a.sc(20)},
+		hint := a.addHint()
+		p.text(strings.ToUpper(hint[:1])+hint[1:]+".", RECT{0, mid, rc.Right, mid + a.sc(20)},
 			a.fontSmall, th.muted, dtCenter|dtSingleLine)
 		return
 	}
@@ -629,7 +659,8 @@ var (
 	rcIcon      = RECT{20, 17, 52, 49}
 	rcTitle     = RECT{64, 13, 480, 36}
 	rcSubtitle  = RECT{64, 36, 600, 53}
-	rcPill      = RECT{560, 22, 752, 46} // right-aligned, as wide as its text
+	rcPill      = RECT{440, 22, 656, 46} // right-aligned, as wide as its text
+	rcKeysBtn   = RECT{664, 20, 752, 48}
 	rcTheme     = RECT{760, 20, 840, 48}
 	rcSpotsHead = RECT{20, 65, 108, 93}
 	rcModeHead  = RECT{508, 65, 840, 93}
@@ -764,11 +795,12 @@ func (a *app) paintField(p *painter, f *field, row96 RECT, active bool) {
 	}
 }
 
-var hotkeyHelp = []struct{ key, text string }{
-	{"F6", "Start / stop"},
-	{"F7", "Add spot at mouse"},
-	{"F8", "Set click point at mouse"},
-	{"Esc", "Cancel picking"},
+// footerKeys are the hotkeys the footer reminds you of, when they're set.
+var footerKeys = []struct{ action, text string }{
+	{"startStop", "Start / stop"},
+	{"addAtMouse", "Add spot at mouse"},
+	{"clickPointAtMouse", "Set click point at mouse"},
+	{"cancelPick", "Cancel picking"},
 }
 
 func (a *app) paintFooter(p *painter) {
@@ -777,17 +809,19 @@ func (a *app) paintFooter(p *painter) {
 	cy := (r.Top + r.Bottom) / 2
 	kh := a.sc(20)
 	x := r.Left
-	for _, k := range hotkeyHelp {
-		kw := max(p.measure(k.key, a.fontSmallB)+a.sc(12), a.sc(24))
+	for _, k := range footerKeys {
+		key := a.keyFor(k.action)
+		if key == "" {
+			continue
+		}
+		kw := max(p.measure(key, a.fontSmallB)+a.sc(12), a.sc(24))
 		kc := RECT{x, cy - kh/2, x + kw, cy - kh/2 + kh}
 		p.frame(kc, a.sc(5), th.card, th.line)
 		col := th.text
-		for _, bad := range a.hotkeyErr {
-			if bad == k.key {
-				col = th.red
-			}
+		if a.keyErr[k.action] {
+			col = th.red
 		}
-		p.text(k.key, kc, a.fontSmallB, col, dtCenter|dtVCenter|dtSingleLine)
+		p.text(key, kc, a.fontSmallB, col, dtCenter|dtVCenter|dtSingleLine)
 		x = kc.Right + a.sc(6)
 		w := p.measure(k.text, a.fontSmall)
 		p.text(k.text, RECT{x, r.Top, x + w, r.Bottom}, a.fontSmall, th.muted, dtLeft|dtVCenter|dtSingleLine)

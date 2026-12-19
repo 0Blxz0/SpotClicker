@@ -43,18 +43,28 @@ func (a *app) startPick(mode, spot int) {
 		return
 	}
 	p := &picker{mode: mode, spot: spot}
+	cancel := a.keys["cancelPick"]
 	if mode == pickAddSpot {
-		p.text = "Click the spot to watch      Esc = cancel"
+		p.text = "Click the spot to watch      Right-click = cancel"
 	} else {
-		p.text = fmt.Sprintf("Click where spot %d should click      Right-click = click the watched spot itself      Esc = cancel", spot+1)
+		p.text = fmt.Sprintf("Click where spot %d should click      Right-click = click the watched spot itself", spot+1)
+	}
+	if cancel.Key != 0 {
+		p.text += "      " + cancel.String() + " = cancel"
 	}
 	p.hook = setMouseHook(mouseHookCallback, a.hinst)
 	if p.hook == 0 {
-		messageBox(a.hwnd, "Couldn't start picking. Point the mouse at the spot and press F7 instead.", "Spot Clicker", mbOK|mbIconWarning)
+		msg := "Couldn't start picking."
+		if k := a.keyFor("addAtMouse"); k != "" {
+			msg += " Point the mouse at the spot and press " + k + " instead."
+		}
+		messageBox(a.hwnd, msg, "Spot Clicker", mbOK|mbIconWarning)
 		return
 	}
 	a.pick = p
-	registerHotKey(a.hwnd, hkEsc, 0, vkEscape)
+	if cancel.Key != 0 {
+		registerHotKey(a.hwnd, hotkeyID("cancelPick"), cancel.Mods, cancel.Key)
+	}
 
 	const exStyle = wsExTopmost | wsExLayered | wsExTransparent | wsExToolWindow | wsExNoActivate
 	wa := monitorWorkArea(getCursorPos())
@@ -84,7 +94,7 @@ func (a *app) finishPick(ok bool, pt POINT, sameAsWatch bool) {
 	a.pick = nil
 	unhook(p.hook)
 	killTimer(a.hwnd, timerZoom)
-	unregisterHotKey(a.hwnd, hkEsc)
+	unregisterHotKey(a.hwnd, hotkeyID("cancelPick"))
 	destroyWindow(p.banner)
 	destroyWindow(p.zoom)
 	showWindow(a.hwnd, swShow)
