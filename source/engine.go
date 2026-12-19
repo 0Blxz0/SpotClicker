@@ -16,6 +16,10 @@ const (
 	ModeOnce  Mode = 0 // one click per color change
 	ModeBurst Mode = 1 // keep clicking for BurstSeconds after a color change
 	ModeTimer Mode = 2 // plain auto clicker: click every TimerInterval ms, ignore color
+	// ModeSequence: the spots take turns, ignoring color. Each one clicks
+	// SeqClicks times, SeqInterval ms apart, then the next spot starts
+	// SeqDelay ms later. After the last spot it goes back to the first.
+	ModeSequence Mode = 3
 )
 
 // readsColor reports whether the mode needs to sample the screen. The timer
@@ -39,6 +43,9 @@ type Settings struct {
 	BurstSeconds  int         `json:"burstSeconds"`
 	BurstInterval int         `json:"burstIntervalMs"`
 	TimerInterval int         `json:"timerIntervalMs"`
+	SeqClicks     int         `json:"seqClicksPerSpot"`
+	SeqInterval   int         `json:"seqIntervalMs"`
+	SeqDelay      int         `json:"seqDelayMs"`
 	Tolerance     int         `json:"tolerance"`
 	AutoRearm     bool        `json:"autoRearm"`
 	RearmDelay    int         `json:"rearmDelayMs"`
@@ -47,7 +54,16 @@ type Settings struct {
 	ShowMarkers   bool        `json:"showMarkers"`
 	TopMost       bool        `json:"topMost"`
 	PollMs        int         `json:"pollMs"`
+	Theme         Theme       `json:"theme"`
 }
+
+type Theme int
+
+const (
+	ThemeAuto  Theme = 0 // follow the Windows light / dark setting
+	ThemeLight Theme = 1
+	ThemeDark  Theme = 2
+)
 
 func defaultSettings() Settings {
 	return Settings{
@@ -55,6 +71,9 @@ func defaultSettings() Settings {
 		BurstSeconds:  30,
 		BurstInterval: 50,
 		TimerInterval: 100,
+		SeqClicks:     1,
+		SeqInterval:   100,
+		SeqDelay:      500,
 		Tolerance:     40,
 		AutoRearm:     true,
 		RearmDelay:    2000,
@@ -78,14 +97,20 @@ func (s Settings) sanitized() Settings {
 	s.BurstSeconds = clamp(s.BurstSeconds, 1, 3600)
 	s.BurstInterval = clamp(s.BurstInterval, 1, 60000)
 	s.TimerInterval = clamp(s.TimerInterval, 1, 600000)
+	s.SeqClicks = clamp(s.SeqClicks, 1, 100000)
+	s.SeqInterval = clamp(s.SeqInterval, 1, 600000)
+	s.SeqDelay = clamp(s.SeqDelay, 0, 600000)
 	s.Tolerance = clamp(s.Tolerance, 0, 255)
 	s.RearmDelay = clamp(s.RearmDelay, 0, 600000)
 	s.PollMs = clamp(s.PollMs, 0, 1000)
-	if s.Mode != ModeBurst && s.Mode != ModeTimer {
+	if s.Mode != ModeBurst && s.Mode != ModeTimer && s.Mode != ModeSequence {
 		s.Mode = ModeOnce
 	}
 	if s.ClickMethod != ClickNoActivate {
 		s.ClickMethod = ClickHardware
+	}
+	if s.Theme != ThemeLight && s.Theme != ThemeDark {
+		s.Theme = ThemeAuto
 	}
 	return s
 }
@@ -116,12 +141,15 @@ const (
 	StBursting
 	StDone    // fired and auto re-arm is off
 	StTicking // timer mode: clicking on a fixed interval
+	StOff     // switched off by the user: not watched, not clicked
+	StQueued  // sequence mode: takes part, waiting for (or having) its turn
 )
 
 type Spot struct {
-	Watch POINT
-	Click POINT
-	Same  bool // click exactly where we watch
+	Watch   POINT
+	Click   POINT
+	Same    bool // click exactly where we watch
+	Enabled bool // switched on in the list
 
 	state     SpotState
 	base      RGB
@@ -157,6 +185,11 @@ type Engine struct {
 	stop    chan struct{}
 	done    chan struct{}
 	onStop  func() // called from the engine goroutine when it stops itself
+
+	mode    Mode      // the mode the spots were last set up for
+	seq     *Spot     // sequence mode: the spot whose turn it is (nil: all off)
+	seqDone int       // clicks it has made this turn
+	seqNext time.Time // when the next sequence click is due
 }
 
 func (e *Engine) Running() bool {
@@ -177,17 +210,11 @@ func (e *Engine) Start() {
 		e.mu.Unlock()
 		return
 	}
-	now := time.Now()
-	timer := e.set.Mode == ModeTimer
 	for _, s := range e.spots {
 		s.clicks = 0
-		if timer {
-			s.state, s.nextClick = StTicking, now // first click right away
-		} else {
-			s.state, s.until = StArming, now
-		}
 	}
 	e.running, e.stopMsg, e.stats = true, "", Stats{}
+	e.prepare(e.set.Mode, time.Now())
 	e.stop, e.done = make(chan struct{}), make(chan struct{})
 	stop, done := e.stop, e.done
 	e.mu.Unlock()
@@ -216,13 +243,129 @@ func (e *Engine) markStopped(msg string) {
 	}
 }
 
-// armSpot makes a spot record a fresh starting color after delay.
-func (e *Engine) armSpot(s *Spot, delay time.Duration) {
-	if e.running {
-		s.state, s.until = StArming, time.Now().Add(delay)
-	} else {
-		s.state = StStopped
+// prepare sets every spot up to start mode m at time now.
+func (e *Engine) prepare(m Mode, now time.Time) {
+	e.mode = m
+	for _, s := range e.spots {
+		e.ready(s, now)
 	}
+	e.seq, e.seqDone, e.seqNext = nil, 0, now
+	if m == ModeSequence {
+		e.seq = e.nextInTurn(nil)
+	}
+}
+
+// ready puts a spot into the starting state for the current mode, to begin at
+// time at: the first timer click, or when the color modes record its starting
+// color.
+func (e *Engine) ready(s *Spot, at time.Time) {
+	switch {
+	case !e.running:
+		s.state = StStopped
+	case !s.Enabled:
+		s.state = StOff
+	case e.mode == ModeTimer:
+		s.state, s.nextClick = StTicking, at
+	case e.mode == ModeSequence:
+		s.state = StQueued
+	default:
+		s.state, s.until = StArming, at
+	}
+}
+
+// armSpot gets a spot that was just added or switched on ready to join in
+// after delay. In the color modes it records a fresh starting color then.
+func (e *Engine) armSpot(s *Spot, delay time.Duration) {
+	e.ready(s, time.Now().Add(delay))
+}
+
+// SetEnabled switches spot i on or off. Call with e.mu held.
+func (e *Engine) SetEnabled(i int, on bool) {
+	if i < 0 || i >= len(e.spots) {
+		return
+	}
+	s := e.spots[i]
+	s.Enabled = on
+	if !on {
+		e.passTurn(s)
+	}
+	e.armSpot(s, 100*time.Millisecond)
+}
+
+// Remove deletes spot i. Call with e.mu held.
+func (e *Engine) Remove(i int) {
+	if i < 0 || i >= len(e.spots) {
+		return
+	}
+	e.passTurn(e.spots[i])
+	e.spots = append(e.spots[:i], e.spots[i+1:]...)
+}
+
+// passTurn moves the sequence on if it's s's turn, because s is being
+// switched off or removed.
+func (e *Engine) passTurn(s *Spot) {
+	if e.seq != s {
+		return
+	}
+	e.seq, e.seqDone = e.nextInTurn(s), 0
+	if e.seq == s {
+		e.seq = nil
+	}
+}
+
+// nextInTurn returns the first switched-on spot after the given one, going
+// round to the start of the list; nil if every spot is off.
+func (e *Engine) nextInTurn(after *Spot) *Spot {
+	start := 0
+	for i, s := range e.spots {
+		if s == after {
+			start = i + 1
+			break
+		}
+	}
+	n := len(e.spots)
+	for k := range n {
+		if s := e.spots[(start+k)%n]; s.Enabled {
+			return s
+		}
+	}
+	return nil
+}
+
+// seqStep runs sequence mode at time now: if a click is due, it returns the
+// point to click and moves the turn along.
+func (e *Engine) seqStep(set Settings, now time.Time) (POINT, bool) {
+	if now.Before(e.seqNext) {
+		return POINT{}, false
+	}
+	if e.seq == nil || !e.seq.Enabled {
+		e.seq, e.seqDone = e.nextInTurn(e.seq), 0
+		if e.seq == nil { // every spot is off; look again shortly
+			e.seqNext = now.Add(15 * time.Millisecond)
+			return POINT{}, false
+		}
+	}
+	s := e.seq
+	s.clicks++
+	s.lastClick = now
+	e.seqDone++
+	if e.seqDone < set.SeqClicks {
+		e.seqNext = nextTick(e.seqNext, now, time.Duration(set.SeqInterval)*time.Millisecond)
+	} else {
+		e.seq, e.seqDone = e.nextInTurn(s), 0
+		e.seqNext = nextTick(e.seqNext, now, time.Duration(set.SeqDelay)*time.Millisecond)
+	}
+	return s.clickPoint(), true
+}
+
+// nextTick schedules the click after one due at prev, keeping a steady beat
+// unless the loop has fallen behind.
+func nextTick(prev, now time.Time, interval time.Duration) time.Time {
+	next := prev.Add(interval)
+	if next.Before(now) {
+		next = now.Add(interval)
+	}
+	return next
 }
 
 func (e *Engine) afterFire(s *Spot, now time.Time) {
@@ -268,33 +411,40 @@ func (e *Engine) loop(stop, done chan struct{}) {
 		e.mu.Lock()
 		set := e.set
 		scanStart := time.Now()
+		if set.Mode != e.mode { // the mode was changed while running
+			if set.Mode.readsColor() && e.mode.readsColor() {
+				e.mode = set.Mode // spots carry on watching
+			} else {
+				e.prepare(set.Mode, scanStart)
+			}
+		}
 		var detectedAt time.Time
 		targets = targets[:0]
-		// nextWake tracks the soonest timer-mode click, so the loop can sleep
-		// until then instead of spinning.
+		// nextWake tracks the soonest timer or sequence click, so the loop can
+		// sleep until then instead of spinning.
 		nextWake := scanStart.Add(time.Hour)
+		if set.Mode == ModeSequence {
+			if p, ok := e.seqStep(set, scanStart); ok {
+				targets = append(targets, p)
+			}
+			nextWake = e.seqNext
+		}
 		for _, s := range e.spots {
+			if !s.Enabled || set.Mode == ModeSequence {
+				continue
+			}
 			if set.Mode == ModeTimer {
-				if s.state != StTicking { // switched into timer mode while running
-					s.state, s.nextClick = StTicking, scanStart
-				}
 				interval := time.Duration(set.TimerInterval) * time.Millisecond
 				if !scanStart.Before(s.nextClick) {
 					targets = append(targets, s.clickPoint())
 					s.clicks++
 					s.lastClick = scanStart
-					s.nextClick = s.nextClick.Add(interval)
-					if s.nextClick.Before(scanStart) {
-						s.nextClick = scanStart.Add(interval)
-					}
+					s.nextClick = nextTick(s.nextClick, scanStart, interval)
 				}
 				if s.nextClick.Before(nextWake) {
 					nextWake = s.nextClick
 				}
 				continue
-			}
-			if s.state == StTicking { // switched out of timer mode while running
-				s.state, s.until = StArming, scanStart
 			}
 			c := smp.at(s.Watch.X, s.Watch.Y)
 			s.now, s.hasNow = c, true
@@ -327,11 +477,7 @@ func (e *Engine) loop(stop, done chan struct{}) {
 					targets = append(targets, s.clickPoint())
 					s.clicks++
 					s.lastClick = scanStart
-					interval := time.Duration(set.BurstInterval) * time.Millisecond
-					s.nextClick = s.nextClick.Add(interval)
-					if s.nextClick.Before(scanStart) {
-						s.nextClick = scanStart.Add(interval)
-					}
+					s.nextClick = nextTick(s.nextClick, scanStart, time.Duration(set.BurstInterval)*time.Millisecond)
 				}
 			}
 		}
@@ -354,10 +500,10 @@ func (e *Engine) loop(stop, done chan struct{}) {
 			e.mu.Unlock()
 		}
 
-		if set.Mode == ModeTimer {
+		if !set.Mode.readsColor() {
 			// Sleep until the next click is due, but wake at least every 15 ms
 			// so Stop and the corner emergency-stop stay responsive. No screen
-			// is read in this mode, so idle cost is near zero.
+			// is read in these modes, so idle cost is near zero.
 			wait := time.Until(nextWake)
 			time.Sleep(clampDur(wait, time.Millisecond, 15*time.Millisecond))
 		} else if set.PollMs <= 0 {

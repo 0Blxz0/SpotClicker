@@ -287,7 +287,7 @@ func (a *app) createMarker(pt POINT, spot int, cross bool) {
 	if hwnd == 0 {
 		return
 	}
-	m := &marker{hwnd: hwnd, spot: spot, cross: cross, color: colGray}
+	m := &marker{hwnd: hwnd, spot: spot, cross: cross, color: th.muted}
 	a.markers = append(a.markers, m)
 	a.markerBy[hwnd] = m
 
@@ -323,7 +323,7 @@ func (a *app) createMarker(pt POINT, spot int, cross bool) {
 
 func (a *app) updateMarkers(views []spotView) {
 	for _, m := range a.markers {
-		col := colGray
+		col := th.muted
 		if m.spot < len(views) {
 			col = views[m.spot].Color
 		}

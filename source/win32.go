@@ -7,6 +7,7 @@ package main
 // runtime keeps them alive and in place for the duration of the call.
 
 import (
+	"math"
 	"syscall"
 	"unsafe"
 )
@@ -16,6 +17,9 @@ var (
 	modGdi32    = syscall.NewLazyDLL("gdi32.dll")
 	modKernel32 = syscall.NewLazyDLL("kernel32.dll")
 	modWinmm    = syscall.NewLazyDLL("winmm.dll")
+	modGdiplus  = syscall.NewLazyDLL("gdiplus.dll")
+	modDwmapi   = syscall.NewLazyDLL("dwmapi.dll")
+	modAdvapi32 = syscall.NewLazyDLL("advapi32.dll")
 
 	pRegisterClassExW              = modUser32.NewProc("RegisterClassExW")
 	pCreateWindowExW               = modUser32.NewProc("CreateWindowExW")
@@ -78,6 +82,13 @@ var (
 	pUnhookWindowsHookEx           = modUser32.NewProc("UnhookWindowsHookEx")
 	pCallNextHookEx                = modUser32.NewProc("CallNextHookEx")
 	pKillTimer                     = modUser32.NewProc("KillTimer")
+	pTrackMouseEvent               = modUser32.NewProc("TrackMouseEvent")
+	pGetFocus                      = modUser32.NewProc("GetFocus")
+	pIsWindowEnabled               = modUser32.NewProc("IsWindowEnabled")
+	pLoadImageW                    = modUser32.NewProc("LoadImageW")
+	pDrawIconEx                    = modUser32.NewProc("DrawIconEx")
+	pDestroyIcon                   = modUser32.NewProc("DestroyIcon")
+	pRedrawWindow                  = modUser32.NewProc("RedrawWindow")
 
 	pCreateCompatibleDC     = modGdi32.NewProc("CreateCompatibleDC")
 	pCreateCompatibleBitmap = modGdi32.NewProc("CreateCompatibleBitmap")
@@ -100,6 +111,33 @@ var (
 	pGetDeviceCaps          = modGdi32.NewProc("GetDeviceCaps")
 	pStretchBlt             = modGdi32.NewProc("StretchBlt")
 	pSetStretchBltMode      = modGdi32.NewProc("SetStretchBltMode")
+	pGetTextExtentPoint32W  = modGdi32.NewProc("GetTextExtentPoint32W")
+	pSetTextCharacterExtra  = modGdi32.NewProc("SetTextCharacterExtra")
+	pGetTextFaceW           = modGdi32.NewProc("GetTextFaceW")
+
+	pGdiplusStartup         = modGdiplus.NewProc("GdiplusStartup")
+	pGdipCreateFromHDC      = modGdiplus.NewProc("GdipCreateFromHDC")
+	pGdipDeleteGraphics     = modGdiplus.NewProc("GdipDeleteGraphics")
+	pGdipSetSmoothingMode   = modGdiplus.NewProc("GdipSetSmoothingMode")
+	pGdipSetPixelOffsetMode = modGdiplus.NewProc("GdipSetPixelOffsetMode")
+	pGdipCreateSolidFill    = modGdiplus.NewProc("GdipCreateSolidFill")
+	pGdipDeleteBrush        = modGdiplus.NewProc("GdipDeleteBrush")
+	pGdipCreatePen1         = modGdiplus.NewProc("GdipCreatePen1")
+	pGdipDeletePen          = modGdiplus.NewProc("GdipDeletePen")
+	pGdipCreatePath         = modGdiplus.NewProc("GdipCreatePath")
+	pGdipDeletePath         = modGdiplus.NewProc("GdipDeletePath")
+	pGdipAddPathArc         = modGdiplus.NewProc("GdipAddPathArc")
+	pGdipClosePathFigure    = modGdiplus.NewProc("GdipClosePathFigure")
+	pGdipFillPath           = modGdiplus.NewProc("GdipFillPath")
+	pGdipDrawPath           = modGdiplus.NewProc("GdipDrawPath")
+	pGdipFillRectangle      = modGdiplus.NewProc("GdipFillRectangle")
+	pGdipFillEllipse        = modGdiplus.NewProc("GdipFillEllipse")
+	pGdipFillPie            = modGdiplus.NewProc("GdipFillPie")
+	pGdipDrawEllipse        = modGdiplus.NewProc("GdipDrawEllipse")
+	pGdipDrawLine           = modGdiplus.NewProc("GdipDrawLine")
+
+	pDwmSetWindowAttribute = modDwmapi.NewProc("DwmSetWindowAttribute")
+	pRegGetValueW          = modAdvapi32.NewProc("RegGetValueW")
 
 	pGetModuleHandleW  = modKernel32.NewProc("GetModuleHandleW")
 	pGetCurrentThread  = modKernel32.NewProc("GetCurrentThread")
@@ -132,29 +170,32 @@ const (
 	bsRadioButton  = 0x4
 	bsOwnerDraw    = 0xB
 
+	esCenter      = 0x1
 	esAutoHScroll = 0x80
 	esNumber      = 0x2000
 	ssNoPrefix    = 0x80
 
-	bmGetCheck = 0xF0
-	bmSetCheck = 0xF1
-
-	bnClicked = 0
-	enChange  = 0x300
+	bnClicked   = 0
+	enSetFocus  = 0x100
+	enKillFocus = 0x200
+	enChange    = 0x300
 
 	wmCreate         = 0x0001
 	wmDestroy        = 0x0002
+	wmSetFocus       = 0x0007
+	wmKillFocus      = 0x0008
+	wmEnable         = 0x000A
 	wmPaint          = 0x000F
 	wmClose          = 0x0010
 	wmEraseBkgnd     = 0x0014
+	wmSettingChange  = 0x001A
 	wmMouseActivate  = 0x0021
-	wmDrawItem       = 0x002B
 	wmSetFont        = 0x0030
+	wmGetDlgCode     = 0x0087
 	wmKeyDown        = 0x0100
 	wmCommand        = 0x0111
 	wmTimer          = 0x0113
 	wmCtlColorEdit   = 0x0133
-	wmCtlColorBtn    = 0x0135
 	wmCtlColorStatic = 0x0138
 	wmMouseMove      = 0x0200
 	wmLButtonDown    = 0x0201
@@ -162,9 +203,15 @@ const (
 	wmRButtonDown    = 0x0204
 	wmRButtonUp      = 0x0205
 	wmMouseWheel     = 0x020A
+	wmCaptureChanged = 0x0215
+	wmMouseLeave     = 0x02A3
 	wmHotKey         = 0x0312
+	wmThemeChanged   = 0x031A
 	wmDpiChanged     = 0x02E0
 	wmApp            = 0x8000
+
+	dlgcWantArrows = 0x1
+	dlgcWantChars  = 0x80
 
 	swHide    = 0
 	swShowNA  = 8
@@ -188,7 +235,11 @@ const (
 	smCyVirtualScreen = 79
 
 	modNoRepeat = 0x4000
+	vkTab       = 0x09
 	vkEscape    = 0x1B
+	vkSpace     = 0x20
+	vkUp        = 0x26
+	vkDown      = 0x28
 	vkDelete    = 0x2E
 	vkF6        = 0x75
 	vkF7        = 0x76
@@ -211,14 +262,14 @@ const (
 	dtCenter      = 0x1
 	dtRight       = 0x2
 	dtVCenter     = 0x4
+	dtBottom      = 0x8
 	dtWordBreak   = 0x10
 	dtSingleLine  = 0x20
+	dtNoClip      = 0x100
 	dtNoPrefix    = 0x800
 	dtEndEllipsis = 0x8000
 
 	bkTransparent = 1
-	odsSelected   = 0x1
-	odsFocus      = 0x10
 
 	fwNormal   = 400
 	fwSemiBold = 600
@@ -239,6 +290,25 @@ const (
 	whMouseLL             = 14
 	llmhfInjected         = 0x1
 	colorOnColor          = 3
+	tmeLeave              = 0x2
+	imageIcon             = 1
+	diNormal              = 3
+	rdwInvalidate         = 0x1
+	rdwErase              = 0x4
+	rdwAllChildren        = 0x80
+	rdwFrame              = 0x400
+
+	dwmwaDarkModeOld  = 19
+	dwmwaDarkMode     = 20
+	dwmwaBorderColor  = 34
+	dwmwaCaptionColor = 35
+	dwmwaTextColor    = 36
+
+	hkeyCurrentUser = 0x80000001
+	rrfRtRegDword   = 0x10
+
+	gpSmoothAntiAlias = 4
+	gpPixelOffsetHalf = 4
 )
 
 var (
@@ -314,16 +384,18 @@ type BITMAPINFOHEADER struct {
 	BiClrImportant  uint32
 }
 
-type DRAWITEMSTRUCT struct {
-	CtlType    uint32
-	CtlID      uint32
-	ItemID     uint32
-	ItemAction uint32
-	ItemState  uint32
-	HwndItem   uintptr
-	HDC        uintptr
-	RcItem     RECT
-	ItemData   uintptr
+type TRACKMOUSEEVENT struct {
+	CbSize      uint32
+	DwFlags     uint32
+	HwndTrack   uintptr
+	DwHoverTime uint32
+}
+
+type gdiplusStartupInput struct {
+	Version                  uint32
+	DebugEventCallback       uintptr
+	SuppressBackgroundThread int32
+	SuppressExternalCodecs   int32
 }
 
 type MSLLHOOKSTRUCT struct {
@@ -600,6 +672,77 @@ func virtualScreen() RECT {
 	return RECT{x, y, x + getSystemMetrics(smCxVirtualScreen), y + getSystemMetrics(smCyVirtualScreen)}
 }
 
+func invalidateRect(hwnd uintptr, rc RECT) {
+	pInvalidateRect.Call(hwnd, uintptr(unsafe.Pointer(&rc)), 0)
+}
+
+// redrawAll repaints a window, its frame and all of its children.
+func redrawAll(hwnd uintptr) {
+	pRedrawWindow.Call(hwnd, 0, 0, rdwInvalidate|rdwErase|rdwAllChildren|rdwFrame)
+}
+
+// trackMouseLeave asks for a WM_MOUSELEAVE when the mouse leaves hwnd.
+func trackMouseLeave(hwnd uintptr) {
+	t := TRACKMOUSEEVENT{DwFlags: tmeLeave, HwndTrack: hwnd}
+	t.CbSize = uint32(unsafe.Sizeof(t))
+	pTrackMouseEvent.Call(uintptr(unsafe.Pointer(&t)))
+}
+
+func getFocus() uintptr {
+	r, _, _ := pGetFocus.Call()
+	return r
+}
+
+func isWindowEnabled(hwnd uintptr) bool {
+	r, _, _ := pIsWindowEnabled.Call(hwnd)
+	return r != 0
+}
+
+// loadIconSized loads an icon resource at a given pixel size, picking the
+// closest image in the icon group.
+func loadIconSized(inst uintptr, name string, size int32) uintptr {
+	r, _, _ := pLoadImageW.Call(inst, uintptr(unsafe.Pointer(utf16(name))), imageIcon, uintptr(size), uintptr(size), 0)
+	return r
+}
+
+func drawIcon(hdc uintptr, x, y int32, icon uintptr, size int32) {
+	pDrawIconEx.Call(hdc, uintptr(x), uintptr(y), icon, uintptr(size), uintptr(size), 0, 0, diNormal)
+}
+
+func destroyIcon(icon uintptr) { pDestroyIcon.Call(icon) }
+
+// systemUsesDarkMode reports whether Windows is set to dark mode for apps.
+func systemUsesDarkMode() bool {
+	var v, n uint32 = 1, 4
+	r, _, _ := pRegGetValueW.Call(hkeyCurrentUser,
+		uintptr(unsafe.Pointer(utf16(`Software\Microsoft\Windows\CurrentVersion\Themes\Personalize`))),
+		uintptr(unsafe.Pointer(utf16("AppsUseLightTheme"))), rrfRtRegDword, 0,
+		uintptr(unsafe.Pointer(&v)), uintptr(unsafe.Pointer(&n)))
+	return r == 0 && v == 0
+}
+
+// styleTitleBar colors the window's title bar to match the app. The color
+// attributes only exist on Windows 11; older versions ignore them.
+func styleTitleBar(hwnd uintptr, dark bool, caption, text, border uint32) {
+	if !available(pDwmSetWindowAttribute) {
+		return
+	}
+	set := func(attr uintptr, v uint32) uintptr {
+		r, _, _ := pDwmSetWindowAttribute.Call(hwnd, attr, uintptr(unsafe.Pointer(&v)), 4)
+		return r
+	}
+	on := uint32(0)
+	if dark {
+		on = 1
+	}
+	if set(dwmwaDarkMode, on) != 0 {
+		set(dwmwaDarkModeOld, on)
+	}
+	set(dwmwaCaptionColor, caption)
+	set(dwmwaTextColor, text)
+	set(dwmwaBorderColor, border)
+}
+
 // ---- gdi32 ----
 
 func createCompatibleDC(hdc uintptr) uintptr {
@@ -683,6 +826,95 @@ func roundRect(hdc uintptr, rc RECT, radius int32, fill, border uint32) {
 func drawText(hdc uintptr, s string, rc RECT, flags uint32) {
 	p, _ := syscall.UTF16FromString(s)
 	pDrawTextW.Call(hdc, uintptr(unsafe.Pointer(&p[0])), uintptr(len(p)-1), uintptr(unsafe.Pointer(&rc)), uintptr(flags))
+}
+
+// textExtent measures s in the font selected into hdc.
+func textExtent(hdc uintptr, s string) (w, h int32) {
+	p, _ := syscall.UTF16FromString(s)
+	var sz struct{ Cx, Cy int32 }
+	pGetTextExtentPoint32W.Call(hdc, uintptr(unsafe.Pointer(&p[0])), uintptr(len(p)-1), uintptr(unsafe.Pointer(&sz)))
+	return sz.Cx, sz.Cy
+}
+
+func setTextCharacterExtra(hdc uintptr, extra int32) {
+	pSetTextCharacterExtra.Call(hdc, uintptr(extra))
+}
+
+// fontExists reports whether Windows has the named font, rather than
+// quietly substituting another one.
+func fontExists(face string) bool {
+	hdc := getDC(0)
+	defer releaseDC(0, hdc)
+	f := createFont(-12, fwNormal, face)
+	defer deleteObject(f)
+	old := selectObject(hdc, f)
+	defer selectObject(hdc, old)
+	buf := make([]uint16, 64)
+	pGetTextFaceW.Call(hdc, uintptr(len(buf)), uintptr(unsafe.Pointer(&buf[0])))
+	return syscall.UTF16ToString(buf) == face
+}
+
+// ---- gdiplus ----
+// GDI+ draws the anti-aliased shapes (rounded corners, circles). Its flat API
+// takes float32 arguments, which on amd64 are passed as their raw bits: Go's
+// syscall layer copies the first four arguments into the float registers
+// too, and the rest go on the stack where the bits are all that matter.
+
+var gdiplusOK bool
+
+func startGdiplus() {
+	if !available(pGdiplusStartup) {
+		return
+	}
+	var token uintptr
+	in := gdiplusStartupInput{Version: 1}
+	r, _, _ := pGdiplusStartup.Call(uintptr(unsafe.Pointer(&token)), uintptr(unsafe.Pointer(&in)), 0)
+	gdiplusOK = r == 0
+}
+
+func f32(v float32) uintptr { return uintptr(math.Float32bits(v)) }
+
+// argb turns a COLORREF into an opaque GDI+ color.
+func argb(c uint32) uintptr {
+	return uintptr(0xFF000000 | (c&0xFF)<<16 | c&0xFF00 | (c>>16)&0xFF)
+}
+
+func gdipGraphics(hdc uintptr) uintptr {
+	var g uintptr
+	pGdipCreateFromHDC.Call(hdc, uintptr(unsafe.Pointer(&g)))
+	if g != 0 {
+		pGdipSetSmoothingMode.Call(g, gpSmoothAntiAlias)
+		pGdipSetPixelOffsetMode.Call(g, gpPixelOffsetHalf)
+	}
+	return g
+}
+
+func gdipBrush(c uint32) uintptr {
+	var b uintptr
+	pGdipCreateSolidFill.Call(argb(c), uintptr(unsafe.Pointer(&b)))
+	return b
+}
+
+func gdipPen(c uint32, width float32) uintptr {
+	var p uintptr
+	pGdipCreatePen1.Call(argb(c), f32(width), 0, uintptr(unsafe.Pointer(&p)))
+	return p
+}
+
+// gdipRoundPath builds a rounded rectangle path; the caller deletes it.
+func gdipRoundPath(x, y, w, h, r float32) uintptr {
+	var path uintptr
+	pGdipCreatePath.Call(0, uintptr(unsafe.Pointer(&path)))
+	d := 2 * r
+	arc := func(ax, ay, start float32) {
+		pGdipAddPathArc.Call(path, f32(ax), f32(ay), f32(d), f32(d), f32(start), f32(90))
+	}
+	arc(x, y, 180)
+	arc(x+w-d, y, 270)
+	arc(x+w-d, y+h-d, 0)
+	arc(x, y+h-d, 90)
+	pGdipClosePathFigure.Call(path)
+	return path
 }
 
 // ---- kernel32 / winmm ----

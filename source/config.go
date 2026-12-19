@@ -3,6 +3,7 @@
 package main
 
 import (
+	"bytes"
 	"encoding/json"
 	"os"
 	"path/filepath"
@@ -14,6 +15,7 @@ type spotConfig struct {
 	ClickX int32 `json:"clickX"`
 	ClickY int32 `json:"clickY"`
 	Same   bool  `json:"clickSameSpot"`
+	Off    bool  `json:"off,omitempty"` // switched off in the list
 }
 
 type config struct {
@@ -37,6 +39,7 @@ func loadConfig() config {
 	if err != nil {
 		return c
 	}
+	data = bytes.TrimPrefix(data, []byte("\xEF\xBB\xBF")) // a byte-order mark, if Notepad saved it
 	if json.Unmarshal(data, &c) != nil {
 		return config{Settings: defaultSettings()}
 	}

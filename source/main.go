@@ -1,7 +1,7 @@
 //go:build windows
 
 // Spot Clicker: watches chosen points on the screen and clicks the moment
-// their color changes.
+// their color changes, or clicks them on a timer.
 package main
 
 import (
@@ -22,12 +22,17 @@ const (
 	idSetClick      = 102
 	idRemove        = 103
 	idClear         = 104
+	idTheme         = 105
 	idModeOnce      = 110
 	idModeBurst     = 111
 	idBurstSecs     = 112
 	idBurstInterval = 113
 	idModeTimer     = 114
 	idTimerInterval = 115
+	idModeSeq       = 116
+	idSeqClicks     = 117
+	idSeqInterval   = 118
+	idSeqDelay      = 119
 	idTol           = 120
 	idAutoRearm     = 121
 	idRearmMs       = 122
@@ -50,44 +55,86 @@ const (
 
 	mainClass   = "SpotClickerMain"
 	listClass   = "SpotClickerList"
+	widgetClass = "SpotClickerWidget"
 	zoomClass   = "SpotClickerZoom"
 	bannerClass = "SpotClickerBanner"
 	markerClass = "SpotClickerMarker"
 
-	clientW   = 560
-	clientH   = 726
+	clientW   = 860
+	clientH   = 624
 	maxSpots  = 10
-	listHeadH = 24
-	listRowH  = 26
-	listRows  = 5
-	listFootH = 18
+	listHeadH = 30
+	listRowH  = 32
+	listRows  = 10
 
 	mainStyle = wsOverlapped | wsCaption | wsSysMenu | wsMinimizeBox | wsClipChildren
 )
 
+// tabModes maps the mode picker's tabs to the modes they choose.
+var tabModes = map[int]Mode{idModeOnce: ModeOnce, idModeBurst: ModeBurst, idModeTimer: ModeTimer, idModeSeq: ModeSequence}
+
+var modeInfo = [...]struct{ tab, desc, note string }{
+	ModeOnce:  {"On change", "Clicks once each time a spot changes color. Press Start while the spots show their normal color.", ""},
+	ModeBurst: {"Burst", "Keeps clicking for a while after a spot changes color, then goes back to watching.", ""},
+	ModeTimer: {"Timer", "A plain auto-clicker: every spot that's on clicks at the same time, on a timer. Ignores color.",
+		"Doesn't read the screen, so it's the lightest mode on your PC."},
+	ModeSequence: {"Sequence", "Spots take turns: one spot clicks, then the next, and round again. Ignores color.", ""},
+}
+
+// field is a row of settings: a label (and a hint under it) on the left; on
+// the right, an optional switch, a number box and the number's unit.
+type field struct {
+	label, hint string
+	sw          int // id of the switch before the box, 0 = none
+	box         int // id of the number box
+	unit        string
+}
+
 var (
-	colBg     = rgb(255, 255, 255)
-	colText   = rgb(31, 41, 55)
-	colMuted  = rgb(107, 114, 128)
-	colBorder = rgb(229, 231, 235)
-	colHead   = rgb(249, 250, 251)
-	colSel    = rgb(224, 236, 255)
-	colGreen  = rgb(22, 163, 74)
-	colRed    = rgb(220, 38, 38)
-	colAmber  = rgb(217, 119, 6)
-	colGray   = rgb(107, 114, 128)
-	colBlue   = rgb(37, 99, 235)
+	fTol        = &field{label: "Change threshold", hint: "Lower is more sensitive (0–255)", box: idTol}
+	fRearm      = &field{label: "Watch again after", hint: "Off: fire once per Start", sw: idAutoRearm, box: idRearmMs, unit: "ms"}
+	fBurstSecs  = &field{label: "Keep clicking for", hint: "After the color changes", box: idBurstSecs, unit: "s"}
+	fBurstEvery = &field{label: "One click every", box: idBurstInterval, unit: "ms"}
+	fTimer      = &field{label: "Click every", hint: "All spots that are on, together", box: idTimerInterval, unit: "ms"}
+	fSeqClicks  = &field{label: "Clicks per spot", hint: "Then it moves to the next spot", box: idSeqClicks}
+	fSeqEvery   = &field{label: "Time between clicks", hint: "On the same spot", box: idSeqInterval, unit: "ms"}
+	fSeqDelay   = &field{label: "Delay before next spot", hint: "Pause between one spot and the next", box: idSeqDelay, unit: "ms"}
+	fPoll       = &field{label: "Check the screen every", hint: "0 = nonstop, uses more CPU", box: idPoll, unit: "ms"}
+
+	// allFields, in tab order.
+	allFields = []*field{fBurstSecs, fBurstEvery, fTimer, fSeqClicks, fSeqEvery, fSeqDelay, fTol, fRearm, fPoll}
+
+	// modeFields lists the rows the mode card shows for each mode. The screen
+	// check rate lives in the options card, as both color modes use it.
+	modeFields = [...][]*field{
+		ModeOnce:     {fTol, fRearm},
+		ModeBurst:    {fBurstSecs, fBurstEvery, fTol, fRearm},
+		ModeTimer:    {fTimer},
+		ModeSequence: {fSeqClicks, fSeqEvery, fSeqDelay},
+	}
+
+	optionRows = []struct {
+		id          int
+		label, hint string
+	}{
+		{idClickMethod, "Non-activating click", "Don't switch windows (test it in your game)"},
+		{idRestore, "Put the mouse back", "Return the cursor after every click"},
+		{idMarkers, "Show markers on screen", "Rings on spots, crosses on click points"},
+		{idTopmost, "Keep this window on top", "Stay above other windows"},
+	}
 )
 
+// ctl is a child window and where it goes, in 96-DPI pixels.
 type ctl struct {
 	hwnd       uintptr
 	x, y, w, h int32
-	font       *uintptr
+	box        bool // a number box: the edit control sits centered inside x, y, w, h
+	field      bool // part of a settings row, positioned by placeFields
 }
 
 type spotView struct {
 	Watch, Click    POINT
-	Same            bool
+	Same, On        bool
 	Base, Now       RGB
 	HasBase, HasNow bool
 	Label           string
@@ -101,22 +148,32 @@ type app struct {
 	list  uintptr
 	dpi   int
 
-	fontN, fontB, fontBig, fontSmall, fontSmallB uintptr
-	bgBrush                                      uintptr
+	fontN, fontB, fontBig, fontTitle, fontSmall, fontSmallB, fontCaps uintptr
+	fieldBrush, logo                                                  uintptr
+	editH                                                             int32
 
-	ctls                      []ctl
-	h                         map[int]uintptr
-	lblStatus, lblStats, hint uintptr
-	statusWarn                bool
+	ctls    []*ctl
+	h       map[int]uintptr
+	c       map[int]*ctl
+	widgets map[uintptr]*widget
+	edits   map[uintptr]bool
+
+	status, stats, pillText string
+	warn                    bool
+	pillColor               uint32
+	focusBox                int  // id of the number box being typed in
+	kbCues                  bool // show focus rings: the keyboard was used last
 
 	eng     *Engine
 	set     Settings
 	ready   bool
 	running bool
 
-	selected int
-	scroll   int
-	view     []spotView
+	selected      int
+	scroll        int
+	listHot       int  // list row under the mouse, -1 for none
+	listHotSwitch bool // the mouse is on that row's switch
+	view          []spotView
 
 	pick     *picker
 	markers  []*marker
@@ -138,20 +195,24 @@ func (a *app) sc(v int32) int32 {
 
 func main() {
 	enableDPIAwareness()
+	startGdiplus()
 	cfg := loadConfig()
 	a := &app{
 		hinst:    moduleHandle(),
 		set:      cfg.Settings,
 		h:        map[int]uintptr{},
+		c:        map[int]*ctl{},
+		widgets:  map[uintptr]*widget{},
+		edits:    map[uintptr]bool{},
 		markerBy: map[uintptr]*marker{},
 		selected: -1,
-		bgBrush:  createSolidBrush(colBg),
+		listHot:  -1,
 	}
 	theApp = a
 	a.eng = &Engine{set: a.set}
 	for _, s := range cfg.Spots {
 		a.eng.spots = append(a.eng.spots, &Spot{
-			Watch: POINT{s.WatchX, s.WatchY}, Click: POINT{s.ClickX, s.ClickY}, Same: s.Same,
+			Watch: POINT{s.WatchX, s.WatchY}, Click: POINT{s.ClickX, s.ClickY}, Same: s.Same, Enabled: !s.Off,
 		})
 	}
 	if len(a.eng.spots) > 0 {
@@ -160,15 +221,17 @@ func main() {
 	a.eng.onStop = func() { postMessage(a.hwnd, wmEngineStopped, 0, 0) }
 
 	icon := loadIconNamed(a.hinst, "APP")
-	regClass(mainClass, wndProc, loadCursor(idcArrow), a.bgBrush, icon)
+	regClass(mainClass, wndProc, loadCursor(idcArrow), 0, icon)
 	regClass(listClass, listProc, loadCursor(idcArrow), 0, 0)
+	regClass(widgetClass, widgetProc, loadCursor(idcArrow), 0, 0)
 	regClass(zoomClass, zoomProc, loadCursor(idcArrow), 0, 0)
 	regClass(bannerClass, bannerProc, loadCursor(idcArrow), 0, 0)
 	regClass(markerClass, markerProc, loadCursor(idcArrow), 0, 0)
 
 	cwDefault := int32(-0x80000000)
-	a.hwnd = createWindow(0, mainClass, "Spot Clicker", mainStyle, cwDefault, cwDefault, 600, 700, 0, 0, a.hinst)
+	a.hwnd = createWindow(0, mainClass, "Spot Clicker", mainStyle, cwDefault, cwDefault, 900, 700, 0, 0, a.hinst)
 	a.dpi = windowDPI(a.hwnd)
+	a.pickTheme()
 	a.createFonts()
 	a.createControls()
 	a.layout()
@@ -184,6 +247,8 @@ func main() {
 	a.registerHotkeys()
 	a.preview = newSampler()
 	a.ready = true
+	a.applySettings()
+	a.updateButtons()
 	a.rebuildMarkers()
 	a.tick()
 	setTimer(a.hwnd, timerUI, 100)
@@ -191,6 +256,12 @@ func main() {
 
 	var m MSG
 	for getMessage(&m) > 0 {
+		switch {
+		case m.Message == wmKeyDown && (m.WParam == vkTab || m.WParam >= 0x25 && m.WParam <= 0x28): // tab, arrows
+			a.setKbCues(true)
+		case m.Message == wmLButtonDown:
+			a.setKbCues(false)
+		}
 		if isDialogMessage(a.hwnd, &m) {
 			continue
 		}
@@ -213,110 +284,202 @@ func regClass(name string, proc func(hwnd, msg, wp, lp uintptr) uintptr, cursor,
 	registerClass(&wc)
 }
 
+// pickTheme chooses the light or dark colors and styles the title bar to match.
+func (a *app) pickTheme() {
+	dark := a.set.Theme == ThemeDark || a.set.Theme == ThemeAuto && systemUsesDarkMode()
+	th = &lightTheme
+	if dark {
+		th = &darkTheme
+	}
+	if a.fieldBrush != 0 {
+		deleteObject(a.fieldBrush)
+	}
+	a.fieldBrush = createSolidBrush(th.field)
+	styleTitleBar(a.hwnd, th.dark, th.bg, th.text, th.line)
+	redrawAll(a.hwnd)
+}
+
+// firstFont returns the first of the named fonts that Windows has.
+func firstFont(faces ...string) string {
+	for _, f := range faces {
+		if fontExists(f) {
+			return f
+		}
+	}
+	return faces[len(faces)-1]
+}
+
 func (a *app) createFonts() {
-	for _, f := range []uintptr{a.fontN, a.fontB, a.fontBig, a.fontSmall, a.fontSmallB} {
+	for _, f := range []uintptr{a.fontN, a.fontB, a.fontBig, a.fontTitle, a.fontSmall, a.fontSmallB, a.fontCaps} {
 		if f != 0 {
 			deleteObject(f)
 		}
 	}
-	pt := func(p int) int32 { return -int32(math.Round(float64(p) * float64(a.dpi) / 72)) }
-	a.fontN = createFont(pt(9), fwNormal, "Segoe UI")
-	a.fontB = createFont(pt(9), fwSemiBold, "Segoe UI")
-	a.fontBig = createFont(pt(11), fwSemiBold, "Segoe UI")
-	a.fontSmall = createFont(pt(8), fwNormal, "Segoe UI")
-	a.fontSmallB = createFont(pt(8), fwSemiBold, "Segoe UI")
+	// Windows 11's Segoe UI Variable where there is one. GDI knows its
+	// semibold styles by these (cut short) family names.
+	regular := firstFont("Segoe UI Variable Text", "Segoe UI")
+	semibold := firstFont("Segoe UI Variable Text Semibold", "Segoe UI Semibold", "Segoe UI")
+	display := firstFont("Segoe UI Variable Display Semib", "Segoe UI Semibold", "Segoe UI")
+	pt := func(p float64) int32 { return -int32(math.Round(p * float64(a.dpi) / 72)) }
+	a.fontN = createFont(pt(9), fwNormal, regular)
+	a.fontB = createFont(pt(9), fwSemiBold, semibold)
+	a.fontBig = createFont(pt(11), fwSemiBold, semibold)
+	a.fontTitle = createFont(pt(15), fwSemiBold, display)
+	a.fontSmall = createFont(pt(8), fwNormal, regular)
+	a.fontSmallB = createFont(pt(8), fwSemiBold, semibold)
+	a.fontCaps = createFont(pt(7.5), fwSemiBold, semibold)
+	if a.logo != 0 {
+		destroyIcon(a.logo)
+	}
+	a.logo = loadIconSized(a.hinst, "APP", a.sc(rcIcon.Right-rcIcon.Left))
 }
 
-func (a *app) add(class, text string, style, ex uint32, id int, x, y, w, h int32, font *uintptr) uintptr {
-	hwnd := createWindow(ex, class, text, wsChild|wsVisible|style, 0, 0, 0, 0, a.hwnd, uintptr(id), a.hinst)
-	a.ctls = append(a.ctls, ctl{hwnd, x, y, w, h, font})
+func (a *app) addCtl(class, text string, style uint32, id int, r RECT) *ctl {
+	hwnd := createWindow(0, class, text, wsChild|wsVisible|style, 0, 0, 0, 0, a.hwnd, uintptr(id), a.hinst)
+	c := &ctl{hwnd: hwnd, x: r.Left, y: r.Top, w: r.Right - r.Left, h: r.Bottom - r.Top}
+	a.ctls = append(a.ctls, c)
 	if id > 0 {
-		a.h[id] = hwnd
+		a.h[id], a.c[id] = hwnd, c
 	}
-	return hwnd
+	return c
 }
 
+func (a *app) addWidget(kind, id int, text string, r RECT) *widget {
+	c := a.addCtl(widgetClass, text, wsTabStop, id, r)
+	w := &widget{hwnd: c.hwnd, id: id, kind: kind, text: text}
+	a.widgets[c.hwnd] = w
+	return w
+}
+
+// Controls are created in tab order: the spots column, then the settings.
 func (a *app) createControls() {
-	s := a.set
-	btn := func(id int, text string, x, w int32) {
-		a.add("BUTTON", text, bsPushButton|wsTabStop, 0, id, x, 12, w, 30, &a.fontN)
+	a.addWidget(wkGhost, idSetClick, "Set click point", RECT{108, 65, 216, 93})
+	a.addWidget(wkGhost, idRemove, "Remove", RECT{224, 65, 300, 93})
+	a.addWidget(wkGhost, idClear, "Clear all", RECT{308, 65, 384, 93})
+	a.addWidget(wkAccent, idAdd, "+  Add spot", RECT{392, 65, 488, 93})
+	a.list = a.addCtl(listClass, "", wsTabStop, 0, rcList).hwnd
+	a.addWidget(wkStart, idStart, "", rcStart)
+
+	tabs := []int{idModeOnce, idModeBurst, idModeTimer, idModeSeq}
+	in := inset(rcTabs, 3, 3)
+	for i, id := range tabs {
+		m := tabModes[id]
+		x0 := in.Left + int32(i)*(in.Right-in.Left)/int32(len(tabs))
+		x1 := in.Left + int32(i+1)*(in.Right-in.Left)/int32(len(tabs))
+		w := a.addWidget(wkTab, id, modeInfo[m].tab, RECT{x0, in.Top, x1, in.Bottom})
+		w.on = func() bool { return a.set.Mode == m }
 	}
-	label := func(text string, x, y, w int32, font *uintptr) uintptr {
-		return a.add("STATIC", text, ssNoPrefix, 0, 0, x, y, w, 20, font)
+	nums := a.numbers()
+	for _, f := range allFields {
+		if f.sw != 0 {
+			w := a.addWidget(wkSwitch, f.sw, "", RECT{})
+			w.on = a.isOn(f.sw)
+			a.c[f.sw].field = true
+		}
+		c := a.addCtl("EDIT", strconv.Itoa(*nums[f.box]), esNumber|esAutoHScroll|esCenter|wsTabStop, f.box, RECT{})
+		c.box, c.field = true, true
+		a.edits[c.hwnd] = true
 	}
-	edit := func(id, val int, x, y, w int32) {
-		a.add("EDIT", strconv.Itoa(val), esNumber|esAutoHScroll|wsTabStop, wsExClientEdge, id, x, y, w, 24, &a.fontN)
+	for i, o := range optionRows {
+		y := int32(optSwitchTop + i*optRowH)
+		w := a.addWidget(wkSwitchRow, o.id, o.label, RECT{512, y, 836, y + optRowH})
+		w.hint, w.on = o.hint, a.isOn(o.id)
 	}
-	check := func(id int, text string, on bool, x, y, w int32) {
-		hw := a.add("BUTTON", text, bsAutoCheckbox|wsTabStop, 0, id, x, y, w, 22, &a.fontN)
-		setCheck(hw, on)
-	}
-	radio := func(id int, text string, on bool, x, y, w int32) {
-		hw := a.add("BUTTON", text, bsRadioButton|wsTabStop, 0, id, x, y, w, 22, &a.fontN)
-		setCheck(hw, on)
-	}
-
-	btn(idAdd, "Add spot", 14, 104)
-	btn(idSetClick, "Set click point", 124, 120)
-	btn(idRemove, "Remove", 250, 80)
-	btn(idClear, "Clear all", 336, 80)
-
-	a.list = a.add(listClass, "", wsTabStop, 0, 0, 14, 50, 532, listHeadH+listRows*listRowH+listFootH, &a.fontN)
-
-	label("What to do when you press Start", 14, 236, 532, &a.fontB)
-	radio(idModeOnce, "Click once when the spot's color changes", s.Mode == ModeOnce, 26, 260, 500)
-	radio(idModeBurst, "Click for", s.Mode == ModeBurst, 26, 286, 74)
-	edit(idBurstSecs, s.BurstSeconds, 102, 285, 40)
-	label("s after it changes, one every", 148, 289, 168, &a.fontN)
-	edit(idBurstInterval, s.BurstInterval, 318, 285, 50)
-	label("ms", 374, 289, 30, &a.fontN)
-	radio(idModeTimer, "Just click every", s.Mode == ModeTimer, 26, 312, 112)
-	edit(idTimerInterval, s.TimerInterval, 140, 311, 50)
-	label("ms   (plain auto-clicker, ignores color)", 196, 315, 330, &a.fontN)
-
-	label("Settings", 14, 350, 532, &a.fontB)
-	check(idClickMethod, "Non-activating click: don't switch windows  (test it works in your game)", s.ClickMethod == ClickNoActivate, 26, 375, 520)
-	label("Trigger when the color changes by more than", 26, 406, 262, &a.fontN)
-	edit(idTol, s.Tolerance, 290, 402, 46)
-	label("(0-255, lower = more sensitive)", 342, 406, 204, &a.fontN)
-	check(idAutoRearm, "After clicking, watch again in", s.AutoRearm, 26, 433, 196)
-	edit(idRearmMs, s.RearmDelay, 224, 432, 58)
-	label("ms   (off: each spot fires once per Start)", 288, 436, 258, &a.fontN)
-	check(idRestore, "Put the mouse back where it was after each click", s.RestoreMouse, 26, 461, 420)
-	check(idMarkers, "Show markers on screen", s.ShowMarkers, 26, 487, 220)
-	check(idTopmost, "Keep this window on top", s.TopMost, 262, 487, 240)
-	label("Check the screen every", 26, 518, 148, &a.fontN)
-	edit(idPoll, s.PollMs, 176, 514, 46)
-	label("ms   (0 = as fast as possible, uses more CPU)", 228, 518, 318, &a.fontN)
-
-	a.add("BUTTON", "", bsOwnerDraw|wsTabStop, 0, idStart, 14, 554, 532, 46, &a.fontBig)
-
-	a.lblStatus = label("", 14, 612, 532, &a.fontN)
-	a.lblStats = label("", 14, 634, 532, &a.fontSmall)
-	a.hint = a.add("STATIC", "", ssNoPrefix, 0, 0, 14, 662, 532, 52, &a.fontSmall)
-
-	a.updateModeEnables()
+	a.addWidget(wkTheme, idTheme, "", rcTheme)
 }
 
-// updateModeEnables greys out the controls that don't apply to the chosen mode,
-// so it's clear which numbers matter.
-func (a *app) updateModeEnables() {
-	m := a.set.Mode
-	color := m.readsColor()
-	enableWindow(a.h[idBurstSecs], m == ModeBurst)
-	enableWindow(a.h[idBurstInterval], m == ModeBurst)
-	enableWindow(a.h[idTimerInterval], m == ModeTimer)
-	enableWindow(a.h[idTol], color)
-	enableWindow(a.h[idAutoRearm], color)
-	enableWindow(a.h[idRearmMs], color)
-	enableWindow(a.h[idPoll], color)
+// isOn returns a function reporting whether a settings switch is on.
+func (a *app) isOn(id int) func() bool {
+	return func() bool {
+		switch id {
+		case idAutoRearm:
+			return a.set.AutoRearm
+		case idRestore:
+			return a.set.RestoreMouse
+		case idClickMethod:
+			return a.set.ClickMethod == ClickNoActivate
+		case idMarkers:
+			return a.set.ShowMarkers
+		case idTopmost:
+			return a.set.TopMost
+		}
+		return false
+	}
+}
+
+// numbers maps each number box to the setting it edits.
+func (a *app) numbers() map[int]*int {
+	s := &a.set
+	return map[int]*int{
+		idBurstSecs: &s.BurstSeconds, idBurstInterval: &s.BurstInterval, idTimerInterval: &s.TimerInterval,
+		idSeqClicks: &s.SeqClicks, idSeqInterval: &s.SeqInterval, idSeqDelay: &s.SeqDelay,
+		idTol: &s.Tolerance, idRearmMs: &s.RearmDelay, idPoll: &s.PollMs,
+	}
 }
 
 func (a *app) layout() {
+	a.editH = a.textHeight(a.fontN)
 	for _, c := range a.ctls {
-		moveWindow(c.hwnd, a.sc(c.x), a.sc(c.y), a.sc(c.w), a.sc(c.h))
-		sendMessage(c.hwnd, wmSetFont, *c.font, 1)
+		sendMessage(c.hwnd, wmSetFont, a.fontN, 0)
+		if !c.field {
+			a.place(c)
+		}
 	}
+	a.placeFields()
+}
+
+// placeFields puts the switches and number boxes of the settings rows where
+// the current mode shows them, and hides the ones it doesn't use.
+func (a *app) placeFields() {
+	shown := map[int]bool{}
+	put := func(f *field, row RECT) {
+		box, sw := fieldParts(f, row)
+		a.setRect(f.box, box)
+		shown[f.box] = true
+		if f.sw != 0 {
+			a.setRect(f.sw, sw)
+			shown[f.sw] = true
+		}
+	}
+	for i, f := range modeFields[a.set.Mode] {
+		put(f, modeRow(i))
+	}
+	put(fPoll, rcPollRow)
+	for _, f := range allFields {
+		for _, id := range []int{f.sw, f.box} {
+			switch {
+			case id == 0:
+			case shown[id]:
+				a.place(a.c[id])
+				showWindow(a.h[id], swShowNA)
+			default:
+				showWindow(a.h[id], swHide)
+			}
+		}
+	}
+}
+
+func (a *app) setRect(id int, r RECT) {
+	c := a.c[id]
+	c.x, c.y, c.w, c.h = r.Left, r.Top, r.Right-r.Left, r.Bottom-r.Top
+}
+
+func (a *app) place(c *ctl) {
+	x, y, w, h := a.sc(c.x), a.sc(c.y), a.sc(c.w), a.sc(c.h)
+	if c.box { // one line of text, centered in the drawn box
+		x, w = x+a.sc(6), w-a.sc(12)
+		y, h = y+(h-a.editH)/2, a.editH
+	}
+	moveWindow(c.hwnd, x, y, w, h)
+}
+
+func (a *app) textHeight(font uintptr) int32 {
+	hdc := getDC(0)
+	defer releaseDC(0, hdc)
+	old := selectObject(hdc, font)
+	defer selectObject(hdc, old)
+	_, h := textExtent(hdc, "0")
+	return h
 }
 
 func (a *app) resizeWindow() {
@@ -325,15 +488,16 @@ func (a *app) resizeWindow() {
 	setWindowPos(a.hwnd, 0, 0, 0, rc.Right-rc.Left, rc.Bottom-rc.Top, swpNoMove|swpNoZOrder|swpNoActivate)
 }
 
-func setCheck(hwnd uintptr, on bool) {
-	v := uintptr(0)
-	if on {
-		v = 1
+// setKbCues turns focus rings on when the keyboard is used, off on a click.
+func (a *app) setKbCues(on bool) {
+	if a.kbCues == on {
+		return
 	}
-	sendMessage(hwnd, bmSetCheck, v, 0)
+	a.kbCues = on
+	if f := getFocus(); f != 0 {
+		invalidate(f)
+	}
 }
-
-func (a *app) checked(id int) bool { return sendMessage(a.h[id], bmGetCheck, 0, 0) == 1 }
 
 func (a *app) num(id, def int) int {
 	v, err := strconv.Atoi(strings.TrimSpace(getWindowText(a.h[id])))
@@ -343,45 +507,28 @@ func (a *app) num(id, def int) int {
 	return v
 }
 
+// readSettings takes the numbers from the boxes.
 func (a *app) readSettings() {
 	if !a.ready {
 		return
 	}
-	s := a.set
-	s.Mode = ModeOnce
-	if a.checked(idModeBurst) {
-		s.Mode = ModeBurst
-	} else if a.checked(idModeTimer) {
-		s.Mode = ModeTimer
+	for id, v := range a.numbers() {
+		*v = a.num(id, *v)
 	}
-	s.BurstSeconds = a.num(idBurstSecs, s.BurstSeconds)
-	s.BurstInterval = a.num(idBurstInterval, s.BurstInterval)
-	s.TimerInterval = a.num(idTimerInterval, s.TimerInterval)
-	s.Tolerance = a.num(idTol, s.Tolerance)
-	s.RearmDelay = a.num(idRearmMs, s.RearmDelay)
-	s.PollMs = a.num(idPoll, s.PollMs)
-	s.AutoRearm = a.checked(idAutoRearm)
-	s.RestoreMouse = a.checked(idRestore)
-	s.ClickMethod = ClickHardware
-	if a.checked(idClickMethod) {
-		s.ClickMethod = ClickNoActivate
-	}
-	s.ShowMarkers = a.checked(idMarkers)
-	s.TopMost = a.checked(idTopmost)
-	a.set = s.sanitized()
+	a.applySettings()
+}
+
+func (a *app) applySettings() {
+	a.set = a.set.sanitized()
 	a.eng.SetSettings(a.set)
-	a.updateModeEnables()
+	enableWindow(a.h[idPoll], a.set.Mode.readsColor())
 }
 
 // showSanitized puts clamped values back into the boxes (e.g. 0 seconds -> 1).
 func (a *app) showSanitized() {
-	for id, v := range map[int]int{
-		idBurstSecs: a.set.BurstSeconds, idBurstInterval: a.set.BurstInterval,
-		idTimerInterval: a.set.TimerInterval,
-		idTol:           a.set.Tolerance, idRearmMs: a.set.RearmDelay, idPoll: a.set.PollMs,
-	} {
-		if a.num(id, -1) != v {
-			setWindowText(a.h[id], strconv.Itoa(v))
+	for id, v := range a.numbers() {
+		if a.num(id, -1) != *v {
+			setWindowText(a.h[id], strconv.Itoa(*v))
 		}
 	}
 }
@@ -410,7 +557,7 @@ func (a *app) save() {
 	c := config{Settings: a.set}
 	a.eng.mu.Lock()
 	for _, s := range a.eng.spots {
-		c.Spots = append(c.Spots, spotConfig{s.Watch.X, s.Watch.Y, s.Click.X, s.Click.Y, s.Same})
+		c.Spots = append(c.Spots, spotConfig{s.Watch.X, s.Watch.Y, s.Click.X, s.Click.Y, s.Same, !s.Enabled})
 	}
 	a.eng.mu.Unlock()
 	if a.hwnd != 0 && !isIconic(a.hwnd) && a.pick == nil {
@@ -428,6 +575,18 @@ func (a *app) spotCount() int {
 	return len(a.eng.spots)
 }
 
+func (a *app) enabledCount() int {
+	a.eng.mu.Lock()
+	defer a.eng.mu.Unlock()
+	n := 0
+	for _, s := range a.eng.spots {
+		if s.Enabled {
+			n++
+		}
+	}
+	return n
+}
+
 func (a *app) addSpot(pt POINT) {
 	e := a.eng
 	e.mu.Lock()
@@ -436,7 +595,7 @@ func (a *app) addSpot(pt POINT) {
 		messageBox(a.hwnd, fmt.Sprintf("You can watch up to %d spots.", maxSpots), "Spot Clicker", mbOK|mbIconWarning)
 		return
 	}
-	s := &Spot{Watch: pt, Click: pt, Same: true}
+	s := &Spot{Watch: pt, Click: pt, Same: true, Enabled: true}
 	e.armSpot(s, 300*time.Millisecond) // give the picker overlay time to vanish
 	e.spots = append(e.spots, s)
 	a.selected = len(e.spots) - 1
@@ -471,11 +630,22 @@ func (a *app) setClickPoint(i int, pt POINT, sameAsWatch bool) {
 	a.spotsChanged()
 }
 
+// toggleSpot switches spot i on or off.
+func (a *app) toggleSpot(i int) {
+	e := a.eng
+	e.mu.Lock()
+	if i >= 0 && i < len(e.spots) {
+		e.SetEnabled(i, !e.spots[i].Enabled)
+	}
+	e.mu.Unlock()
+	a.spotsChanged()
+}
+
 func (a *app) removeSelected() {
 	e := a.eng
 	e.mu.Lock()
 	if a.selected >= 0 && a.selected < len(e.spots) {
-		e.spots = append(e.spots[:a.selected], e.spots[a.selected+1:]...)
+		e.Remove(a.selected)
 		if a.selected >= len(e.spots) {
 			a.selected = len(e.spots) - 1
 		}
@@ -486,7 +656,7 @@ func (a *app) removeSelected() {
 
 func (a *app) clearSpots() {
 	a.eng.mu.Lock()
-	a.eng.spots = nil
+	a.eng.spots, a.eng.seq = nil, nil
 	a.eng.mu.Unlock()
 	a.selected = -1
 	a.spotsChanged()
@@ -497,17 +667,40 @@ func (a *app) spotsChanged() {
 	if a.selected >= n {
 		a.selected = n - 1
 	}
-	if a.selected >= 0 {
-		if a.selected < a.scroll {
-			a.scroll = a.selected
-		} else if a.selected >= a.scroll+listRows {
-			a.scroll = a.selected - listRows + 1
-		}
-	}
+	a.scrollToSelected()
 	a.scroll = max(0, min(a.scroll, n-listRows))
 	a.tick()
 	a.rebuildMarkers()
+	a.updateButtons()
+	invalidate(a.hwnd) // the spot count in the heading
 	a.save()
+}
+
+// selectionChanged keeps the selection visible without saving.
+func (a *app) selectionChanged() {
+	a.scrollToSelected()
+	invalidate(a.list)
+	a.updateButtons()
+}
+
+func (a *app) scrollToSelected() {
+	if a.selected < 0 {
+		return
+	}
+	if a.selected < a.scroll {
+		a.scroll = a.selected
+	} else if a.selected >= a.scroll+listRows {
+		a.scroll = a.selected - listRows + 1
+	}
+}
+
+// updateButtons greys out the spot buttons that have nothing to act on.
+func (a *app) updateButtons() {
+	n := a.spotCount()
+	enableWindow(a.h[idSetClick], a.targetSpot() >= 0)
+	enableWindow(a.h[idRemove], a.selected >= 0 && a.selected < n)
+	enableWindow(a.h[idClear], n > 0)
+	enableWindow(a.h[idAdd], n < maxSpots)
 }
 
 // ---- running ----
@@ -521,6 +714,10 @@ func (a *app) toggle() {
 	} else {
 		if a.spotCount() == 0 {
 			messageBox(a.hwnd, "Add at least one spot first.\n\nClick \"Add spot\", or point the mouse at the spot and press F7.", "Spot Clicker", mbOK|mbIconWarning)
+			return
+		}
+		if a.enabledCount() == 0 {
+			messageBox(a.hwnd, "Every spot is switched off.\n\nSwitch at least one on in the list.", "Spot Clicker", mbOK|mbIconWarning)
 			return
 		}
 		a.readSettings()
@@ -538,30 +735,45 @@ func (a *app) snapshot() (views []spotView, st Stats, running bool, msg string) 
 	defer e.mu.Unlock()
 	now := time.Now()
 	for _, s := range e.spots {
-		v := spotView{Watch: s.Watch, Click: s.clickPoint(), Same: s.Same, Now: s.now, HasNow: s.hasNow, Clicks: s.clicks}
+		v := spotView{Watch: s.Watch, Click: s.clickPoint(), Same: s.Same, On: s.Enabled, Now: s.now, HasNow: s.hasNow, Clicks: s.clicks}
+		taking := false // it's this spot's turn in sequence mode
 		switch s.state {
 		case StStopped:
-			v.Label, v.Color = "Stopped", colGray
+			v.Label, v.Color = "Ready", th.muted
+			if !s.Enabled {
+				v.Label, v.Color = "Off", th.faint
+			}
+		case StOff:
+			v.Label, v.Color = "Off", th.faint
 		case StArming:
-			v.Label, v.Color = "Getting ready", colAmber
+			v.Label, v.Color = "Getting ready", th.amber
 			if s.clicks > 0 {
 				v.Label = "Re-arming"
 			}
 		case StWatching:
-			v.Label, v.Color = "Watching", colGreen
+			v.Label, v.Color = "Watching", th.green
 			v.Base, v.HasBase = s.base, true
 		case StBursting:
 			left := int(math.Ceil(s.until.Sub(now).Seconds()))
-			v.Label, v.Color = fmt.Sprintf("Clicking %ds", max(left, 0)), colRed
+			v.Label, v.Color = fmt.Sprintf("Clicking %ds", max(left, 0)), th.red
 			v.Base, v.HasBase = s.base, true
 		case StDone:
-			v.Label, v.Color = "Done", colBlue
+			v.Label, v.Color = "Done", th.blue
 			v.Base, v.HasBase = s.base, true
 		case StTicking:
-			v.Label, v.Color = "Clicking", colRed
+			v.Label, v.Color = "Clicking", th.red
+		case StQueued:
+			v.Label, v.Color = "Waiting", th.muted
+			if s == e.seq {
+				taking = true
+				v.Label, v.Color = "Up next", th.amber
+				if e.seqDone > 0 {
+					v.Label, v.Color = fmt.Sprintf("Clicking %d/%d", e.seqDone, e.set.SeqClicks), th.red
+				}
+			}
 		}
-		if s.state != StBursting && s.state != StTicking && !s.lastClick.IsZero() && now.Sub(s.lastClick) < 700*time.Millisecond {
-			v.Label, v.Color = "Clicked!", colRed
+		if s.state != StBursting && s.state != StTicking && !taking && !s.lastClick.IsZero() && now.Sub(s.lastClick) < 700*time.Millisecond {
+			v.Label, v.Color = "Clicked!", th.red
 		}
 		views = append(views, v)
 	}
@@ -591,13 +803,14 @@ func (a *app) tick() {
 	a.updateStatus(views, st, running, msg)
 }
 
+// coveredSpot returns a switched-on spot that this window is on top of, or -1.
 func (a *app) coveredSpot(views []spotView) int {
 	if isIconic(a.hwnd) || a.pick != nil {
 		return -1
 	}
 	r := getWindowRect(a.hwnd)
 	for i, v := range views {
-		if v.Watch.X >= r.Left && v.Watch.X < r.Right && v.Watch.Y >= r.Top && v.Watch.Y < r.Bottom {
+		if v.On && v.Watch.X >= r.Left && v.Watch.X < r.Right && v.Watch.Y >= r.Top && v.Watch.Y < r.Bottom {
 			return i
 		}
 	}
@@ -607,61 +820,77 @@ func (a *app) coveredSpot(views []spotView) int {
 func (a *app) updateStatus(views []spotView, st Stats, running bool, msg string) {
 	var status, stats string
 	warn := false
-	n := len(views)
+	on := 0
+	for _, v := range views {
+		if v.On {
+			on++
+		}
+	}
 	plural := func(k int, word string) string {
 		if k == 1 {
 			return fmt.Sprintf("%d %s", k, word)
 		}
 		return fmt.Sprintf("%d %ss", k, word)
 	}
-	switch {
-	case a.coveredSpot(views) >= 0:
-		status = fmt.Sprintf("Spot %d is underneath this window. Move this window so it doesn't cover your spots.", a.coveredSpot(views)+1)
-		warn = true
-	case running && a.set.Mode == ModeTimer:
-		status = fmt.Sprintf("Auto-clicking %s.  %s so far.", plural(n, "spot"), plural(st.TotalClicks, "click"))
+	mode := a.set.Mode
+	clicks := plural(st.TotalClicks, "click")
+	switch covered := a.coveredSpot(views); {
+	case covered >= 0:
+		status, warn = fmt.Sprintf("Spot %d is under this window. Move the window off your spots.", covered+1), true
+	case running && mode == ModeTimer:
+		status = fmt.Sprintf("Auto-clicking %s.  %s so far.", plural(on, "spot"), clicks)
+	case running && mode == ModeSequence:
+		status = fmt.Sprintf("Taking turns between %s.  %s so far.", plural(on, "spot"), clicks)
 	case running:
-		status = fmt.Sprintf("Watching %s.  %s so far.", plural(n, "spot"), plural(st.TotalClicks, "click"))
+		status = fmt.Sprintf("Watching %s.  %s so far.", plural(on, "spot"), clicks)
 	case msg != "":
 		status, warn = msg, true
-	case n == 0:
-		status = "Add a spot to watch: click \"Add spot\", or point the mouse at it and press F7."
+	case len(views) == 0:
+		status = "Add a spot to watch: click Add spot, or point the mouse at it and press F7."
+	case on == 0:
+		status = "Every spot is switched off. Switch one on in the list."
+	case on < len(views):
+		status = fmt.Sprintf("Ready with %d of %d spots on. Press F6 or Start.", on, len(views))
 	default:
-		status = fmt.Sprintf("Ready with %s. Press F6 or \"Start watching\".", plural(n, "spot"))
+		status = fmt.Sprintf("Ready with %s. Press F6 or Start.", plural(on, "spot"))
 	}
-	if running && a.set.Mode == ModeTimer {
-		method := "move mouse"
-		if a.set.ClickMethod == ClickNoActivate {
-			method = "non-activating"
-		}
-		stats = fmt.Sprintf("Clicking every %d ms   |   method: %s", a.set.TimerInterval, method)
-	} else if running {
+	method := "normal click"
+	if a.set.ClickMethod == ClickNoActivate {
+		method = "non-activating click"
+	}
+	switch {
+	case running && mode == ModeTimer:
+		stats = fmt.Sprintf("Clicking every %d ms  ·  %s", a.set.TimerInterval, method)
+	case running && mode == ModeSequence:
+		stats = fmt.Sprintf("%s per spot, %d ms apart  ·  %d ms before the next spot  ·  %s",
+			plural(a.set.SeqClicks, "click"), a.set.SeqInterval, a.set.SeqDelay, method)
+	case running:
 		if now := time.Now(); now.Sub(a.rateAt) >= time.Second {
 			a.rate = float64(st.Scans-a.rateScans) / now.Sub(a.rateAt).Seconds()
 			a.rateAt, a.rateScans = now, st.Scans
 		}
-		stats = fmt.Sprintf("Screen check: %.2f ms for all spots   |   %.0f checks per second", float64(st.ScanAvg.Microseconds())/1000, a.rate)
+		stats = fmt.Sprintf("Screen check: %.2f ms for all spots  ·  %.0f checks per second", float64(st.ScanAvg.Microseconds())/1000, a.rate)
 		if st.LastReact > 0 {
-			stats += fmt.Sprintf("   |   Last reaction: %.2f ms", float64(st.LastReact.Microseconds())/1000)
+			stats += fmt.Sprintf("  ·  Last reaction: %.2f ms", float64(st.LastReact.Microseconds())/1000)
 		}
+	case len(a.hotkeyErr) > 0:
+		stats = "Hotkeys taken by another program: " + strings.Join(a.hotkeyErr, ", ")
 	}
-	hint := "Hotkeys:  F6 start / stop    F7 add a spot at the mouse    F8 set the selected spot's click point at the mouse\r\n" +
-		"Emergency stop: push the mouse into the top-left corner of your main screen."
-	if len(a.hotkeyErr) > 0 {
-		hint += "\r\nNot available (used by another program): " + strings.Join(a.hotkeyErr, ", ")
+	pill, pillCol := "Ready", th.muted
+	switch {
+	case running:
+		pill, pillCol = "Running", th.green
+	case msg != "":
+		pill, pillCol = "Stopped", th.red
 	}
-	if warn != a.statusWarn {
-		a.statusWarn = warn
-		invalidate(a.lblStatus)
-	}
-	setTextIfChanged(a.lblStatus, status)
-	setTextIfChanged(a.lblStats, stats)
-	setTextIfChanged(a.hint, hint)
-}
 
-func setTextIfChanged(hwnd uintptr, s string) {
-	if getWindowText(hwnd) != s {
-		setWindowText(hwnd, s)
+	if status != a.status || warn != a.warn || stats != a.stats {
+		a.status, a.warn, a.stats = status, warn, stats
+		invalidateRect(a.hwnd, a.r(RECT{rcStatus.Left, rcStatus.Top, rcStats.Right, rcStats.Bottom}))
+	}
+	if pill != a.pillText || pillCol != a.pillColor {
+		a.pillText, a.pillColor = pill, pillCol
+		invalidateRect(a.hwnd, a.r(rcPill))
 	}
 }
 
@@ -670,25 +899,35 @@ func setTextIfChanged(hwnd uintptr, s string) {
 func wndProc(hwnd, msg, wp, lp uintptr) uintptr {
 	a := theApp
 	switch uint32(msg) {
+	case wmEraseBkgnd:
+		return 1
+	case wmPaint:
+		var ps PAINTSTRUCT
+		hdc := beginPaint(hwnd, &ps)
+		rc := getClientRect(hwnd)
+		buffered(hdc, rc, func(p *painter) { a.paintMain(p, rc, ps.RcPaint) })
+		endPaint(hwnd, &ps)
+		return 0
 	case wmCommand:
 		a.onCommand(int(loword(wp)), hiword(wp))
 		return 0
-	case wmDrawItem:
-		if a.drawStartButton((*DRAWITEMSTRUCT)(unsafe.Pointer(lp))) {
-			return 1
+	case wmCtlColorEdit, wmCtlColorStatic:
+		if a.edits[lp] {
+			col := th.text
+			if !isWindowEnabled(lp) {
+				col = th.faint
+			}
+			setTextColor(wp, col)
+			setBkColor(wp, th.field)
+			return a.fieldBrush
 		}
-	case wmCtlColorStatic, wmCtlColorBtn:
-		hdc := wp
-		setBkColor(hdc, colBg)
-		switch {
-		case lp == a.hint || lp == a.lblStats:
-			setTextColor(hdc, colMuted)
-		case lp == a.lblStatus && a.statusWarn:
-			setTextColor(hdc, colRed)
-		default:
-			setTextColor(hdc, colText)
+	case wmLButtonDown:
+		setFocus(hwnd) // a click on empty space leaves the number boxes
+		return 0
+	case wmSettingChange, wmThemeChanged:
+		if a.set.Theme == ThemeAuto && systemUsesDarkMode() != th.dark {
+			a.pickTheme()
 		}
-		return a.bgBrush
 	case wmTimer:
 		if wp == timerZoom {
 			a.updateZoom()
@@ -713,6 +952,7 @@ func wndProc(hwnd, msg, wp, lp uintptr) uintptr {
 		setWindowPos(hwnd, 0, r.Left, r.Top, r.Right-r.Left, r.Bottom-r.Top, swpNoZOrder|swpNoActivate)
 		a.resizeWindow()
 		a.rebuildMarkers()
+		redrawAll(hwnd)
 		return 0
 	case wmClose:
 		a.eng.Stop("")
@@ -734,10 +974,18 @@ func (a *app) onCommand(id int, code uint32) {
 	if !a.ready {
 		return
 	}
-	switch id {
-	case idBurstSecs, idBurstInterval, idTimerInterval, idTol, idRearmMs, idPoll:
-		if code == enChange {
+	if c := a.c[id]; c != nil && c.box {
+		switch code {
+		case enChange:
 			a.readSettings()
+		case enSetFocus:
+			a.focusBox = id
+			a.invalidateBox(c)
+		case enKillFocus:
+			if a.focusBox == id {
+				a.focusBox = 0
+			}
+			a.invalidateBox(c)
 		}
 		return
 	}
@@ -750,8 +998,6 @@ func (a *app) onCommand(id int, code uint32) {
 	case idSetClick:
 		if i := a.targetSpot(); i >= 0 {
 			a.startPick(pickClickPoint, i)
-		} else {
-			messageBox(a.hwnd, "Select a spot in the list first.", "Spot Clicker", mbOK)
 		}
 	case idRemove:
 		a.removeSelected()
@@ -759,22 +1005,49 @@ func (a *app) onCommand(id int, code uint32) {
 		if a.spotCount() > 0 && messageBox(a.hwnd, "Remove all spots?", "Spot Clicker", mbYesNo|mbIconWarning) == idYes {
 			a.clearSpots()
 		}
-	case idModeOnce, idModeBurst, idModeTimer:
-		setCheck(a.h[idModeOnce], id == idModeOnce)
-		setCheck(a.h[idModeBurst], id == idModeBurst)
-		setCheck(a.h[idModeTimer], id == idModeTimer)
-		a.readSettings()
-	case idAutoRearm, idRestore, idClickMethod:
-		a.readSettings()
+	case idModeOnce, idModeBurst, idModeTimer, idModeSeq:
+		if a.set.Mode != tabModes[id] {
+			a.set.Mode = tabModes[id]
+			a.applySettings()
+			a.placeFields()
+			redrawAll(a.hwnd)
+		}
+	case idAutoRearm:
+		a.set.AutoRearm = !a.set.AutoRearm
+		a.applySettings()
+	case idRestore:
+		a.set.RestoreMouse = !a.set.RestoreMouse
+		a.applySettings()
+	case idClickMethod:
+		if a.set.ClickMethod == ClickNoActivate {
+			a.set.ClickMethod = ClickHardware
+		} else {
+			a.set.ClickMethod = ClickNoActivate
+		}
+		a.applySettings()
 	case idMarkers:
-		a.readSettings()
+		a.set.ShowMarkers = !a.set.ShowMarkers
+		a.applySettings()
 		a.rebuildMarkers()
 	case idTopmost:
-		a.readSettings()
+		a.set.TopMost = !a.set.TopMost
+		a.applySettings()
 		a.applyTopmost()
+	case idTheme:
+		a.set.Theme = (a.set.Theme + 1) % 3
+		a.applySettings()
+		a.pickTheme()
 	case idStart:
 		a.toggle()
 	}
+	if w := a.widgets[a.h[id]]; w != nil {
+		invalidate(w.hwnd)
+	}
+}
+
+// invalidateBox redraws the frame around a number box, which shows the focus.
+func (a *app) invalidateBox(c *ctl) {
+	invalidateRect(a.hwnd, inset(a.r(RECT{c.x, c.y, c.x + c.w, c.y + c.h}), -2, -2))
 }
 
 func (a *app) onHotkey(id int) {
@@ -801,53 +1074,7 @@ func (a *app) onHotkey(id int) {
 	}
 }
 
-func (a *app) drawStartButton(d *DRAWITEMSTRUCT) bool {
-	if d.CtlID != idStart {
-		return false
-	}
-	pressed := d.ItemState&odsSelected != 0
-	start := "Start watching   (F6)"
-	if a.set.Mode == ModeTimer {
-		start = "Start clicking   (F6)"
-	}
-	col, text := colGreen, start
-	if a.running {
-		col, text = colRed, "Stop   (F6)"
-	}
-	if pressed {
-		col = darken(col)
-	}
-	fillRect(d.HDC, d.RcItem, colBg)
-	roundRect(d.HDC, d.RcItem, a.sc(10), col, col)
-	setBkMode(d.HDC, bkTransparent)
-	setTextColor(d.HDC, rgb(255, 255, 255))
-	selectObject(d.HDC, a.fontBig)
-	drawText(d.HDC, text, d.RcItem, dtCenter|dtVCenter|dtSingleLine|dtNoPrefix)
-	return true
-}
-
-func darken(c uint32) uint32 {
-	r, g, b := c&0xFF, (c>>8)&0xFF, (c>>16)&0xFF
-	return rgb(uint8(r*4/5), uint8(g*4/5), uint8(b*4/5))
-}
-
 // ---- spot list ----
-
-type column struct {
-	x, w  int32
-	title string
-	align uint32
-}
-
-var listCols = []column{
-	{8, 24, "#", dtLeft},
-	{34, 88, "Watch at", dtLeft},
-	{124, 88, "Click at", dtLeft},
-	{214, 86, "Start color", dtLeft},
-	{302, 86, "Color now", dtLeft},
-	{390, 92, "Status", dtLeft},
-	{482, 42, "Clicks", dtRight},
-}
 
 func listProc(hwnd, msg, wp, lp uintptr) uintptr {
 	a := theApp
@@ -855,18 +1082,36 @@ func listProc(hwnd, msg, wp, lp uintptr) uintptr {
 	case wmEraseBkgnd:
 		return 1
 	case wmPaint:
-		a.paintList(hwnd)
+		var ps PAINTSTRUCT
+		hdc := beginPaint(hwnd, &ps)
+		rc := getClientRect(hwnd)
+		buffered(hdc, rc, func(p *painter) { a.paintList(p, rc) })
+		endPaint(hwnd, &ps)
 		return 0
-	case 0x0087: // WM_GETDLGCODE: we handle the arrow keys ourselves
-		return 0x1
+	case wmGetDlgCode: // we handle the arrow keys and Space ourselves
+		return dlgcWantArrows | dlgcWantChars
+	case wmSetFocus, wmKillFocus:
+		invalidate(hwnd)
+	case wmMouseMove:
+		row, onSwitch := a.listHit(lp)
+		if row != a.listHot || onSwitch != a.listHotSwitch {
+			a.listHot, a.listHotSwitch = row, onSwitch
+			invalidate(hwnd)
+		}
+		trackMouseLeave(hwnd)
+		return 0
+	case wmMouseLeave:
+		a.listHot, a.listHotSwitch = -1, false
+		invalidate(hwnd)
+		return 0
 	case wmLButtonDown:
 		setFocus(hwnd)
-		y := int32(int16(hiword(lp)))
-		if y >= a.sc(listHeadH) {
-			row := int((y-a.sc(listHeadH))/a.sc(listRowH)) + a.scroll
-			if row < len(a.view) {
-				a.selected = row
-				invalidate(hwnd)
+		if row, onSwitch := a.listHit(lp); row >= 0 {
+			a.selected = row
+			if onSwitch {
+				a.toggleSpot(row)
+			} else {
+				a.selectionChanged()
 			}
 		}
 		return 0
@@ -879,15 +1124,19 @@ func listProc(hwnd, msg, wp, lp uintptr) uintptr {
 		switch wp {
 		case vkDelete:
 			a.removeSelected()
-		case 0x26: // up
+		case vkSpace:
+			if a.selected >= 0 {
+				a.toggleSpot(a.selected)
+			}
+		case vkUp:
 			if a.selected > 0 {
 				a.selected--
-				a.spotsChangedLight()
+				a.selectionChanged()
 			}
-		case 0x28: // down
+		case vkDown:
 			if a.selected < len(a.view)-1 {
 				a.selected++
-				a.spotsChangedLight()
+				a.selectionChanged()
 			}
 		}
 		return 0
@@ -895,101 +1144,16 @@ func listProc(hwnd, msg, wp, lp uintptr) uintptr {
 	return defWindowProc(hwnd, msg, wp, lp)
 }
 
-// spotsChangedLight keeps the selection visible without saving.
-func (a *app) spotsChangedLight() {
-	if a.selected < a.scroll {
-		a.scroll = a.selected
-	} else if a.selected >= a.scroll+listRows {
-		a.scroll = a.selected - listRows + 1
+// listHit finds the list row at a mouse position (-1 for none) and whether
+// the mouse is on that row's on/off switch.
+func (a *app) listHit(lp uintptr) (int, bool) {
+	x, y := int32(int16(loword(lp))), int32(int16(hiword(lp)))
+	if y < a.sc(listHeadH) {
+		return -1, false
 	}
-	invalidate(a.list)
-}
-
-func (a *app) paintList(hwnd uintptr) {
-	var ps PAINTSTRUCT
-	hdc := beginPaint(hwnd, &ps)
-	defer endPaint(hwnd, &ps)
-	rc := getClientRect(hwnd)
-	mdc := createCompatibleDC(hdc)
-	bmp := createCompatibleBitmap(hdc, rc.Right, rc.Bottom)
-	oldBmp := selectObject(mdc, bmp)
-	defer func() {
-		bitBlt(hdc, 0, 0, rc.Right, rc.Bottom, mdc, 0, 0)
-		selectObject(mdc, oldBmp)
-		deleteObject(bmp)
-		deleteDC(mdc)
-	}()
-
-	fillRect(mdc, rc, colBg)
-	headH, rowH := a.sc(listHeadH), a.sc(listRowH)
-	fillRect(mdc, RECT{0, 0, rc.Right, headH}, colHead)
-	fillRect(mdc, RECT{0, headH - 1, rc.Right, headH}, colBorder)
-	setBkMode(mdc, bkTransparent)
-	oldFont := selectObject(mdc, a.fontSmallB)
-	defer selectObject(mdc, oldFont)
-	setTextColor(mdc, colMuted)
-	cell := func(c column, top, bottom int32) RECT {
-		return RECT{a.sc(c.x), top, a.sc(c.x + c.w), bottom}
+	row := int((y-a.sc(listHeadH))/a.sc(listRowH)) + a.scroll
+	if row >= len(a.view) || row >= a.scroll+listRows {
+		return -1, false
 	}
-	for _, c := range listCols {
-		drawText(mdc, c.title, cell(c, 0, headH), c.align|dtVCenter|dtSingleLine|dtNoPrefix)
-	}
-
-	selectObject(mdc, a.fontN)
-	if len(a.view) == 0 {
-		setTextColor(mdc, colMuted)
-		body := RECT{a.sc(16), headH + a.sc(40), rc.Right - a.sc(16), rc.Bottom}
-		drawText(mdc, "No spots yet.\r\nClick \"Add spot\", or point the mouse at a spot and press F7.", body, dtCenter|dtWordBreak|dtNoPrefix)
-	}
-	for i := a.scroll; i < len(a.view) && i < a.scroll+listRows; i++ {
-		v := a.view[i]
-		top := headH + int32(i-a.scroll)*rowH
-		bottom := top + rowH
-		if i == a.selected {
-			fillRect(mdc, RECT{0, top, rc.Right, bottom}, colSel)
-		}
-		fillRect(mdc, RECT{0, bottom - 1, rc.Right, bottom}, colBorder)
-		flags := uint32(dtVCenter | dtSingleLine | dtNoPrefix | dtEndEllipsis)
-		text := func(col int, s string, color uint32) {
-			setTextColor(mdc, color)
-			drawText(mdc, s, cell(listCols[col], top, bottom), listCols[col].align|flags)
-		}
-		swatch := func(col int, c RGB) {
-			x := a.sc(listCols[col].x)
-			sz := a.sc(14)
-			y := top + (rowH-sz)/2
-			fillRect(mdc, RECT{x, y, x + sz, y + sz}, c.colorref())
-			frameRect(mdc, RECT{x, y, x + sz, y + sz}, rgb(156, 163, 175))
-			setTextColor(mdc, colText)
-			drawText(mdc, c.hex(), RECT{x + sz + a.sc(6), top, a.sc(listCols[col].x + listCols[col].w), bottom}, flags)
-		}
-		text(0, strconv.Itoa(i+1), colText)
-		text(1, fmt.Sprintf("%d, %d", v.Watch.X, v.Watch.Y), colText)
-		if v.Same {
-			text(2, "same spot", colMuted)
-		} else {
-			text(2, fmt.Sprintf("%d, %d", v.Click.X, v.Click.Y), colText)
-		}
-		if v.HasBase {
-			swatch(3, v.Base)
-		} else {
-			text(3, "-", colMuted)
-		}
-		if v.HasNow {
-			swatch(4, v.Now)
-		}
-		dot := a.sc(8)
-		dx, dy := a.sc(listCols[5].x), top+(rowH-dot)/2
-		roundRect(mdc, RECT{dx, dy, dx + dot, dy + dot}, dot, v.Color, v.Color)
-		setTextColor(mdc, v.Color)
-		drawText(mdc, v.Label, RECT{dx + dot + a.sc(6), top, a.sc(listCols[5].x + listCols[5].w), bottom}, flags)
-		text(6, strconv.Itoa(v.Clicks), colText)
-	}
-	if n := len(a.view); n > listRows {
-		setTextColor(mdc, colMuted)
-		selectObject(mdc, a.fontSmall)
-		more := fmt.Sprintf("%d-%d of %d (scroll)", a.scroll+1, min(a.scroll+listRows, n), n)
-		drawText(mdc, more, RECT{0, rc.Bottom - a.sc(16), rc.Right - a.sc(8), rc.Bottom}, dtRight|dtSingleLine|dtNoPrefix)
-	}
-	frameRect(mdc, rc, colBorder)
+	return row, a.overListSwitch(x)
 }
